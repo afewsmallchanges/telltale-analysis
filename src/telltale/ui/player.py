@@ -32,13 +32,14 @@ from PySide6.QtWidgets import (
 )
 
 from .. import settings
+from . import theme
 from ..core.boards import BoardInfo, load_image
 from ..core.clip import ClipInfo
 from ..core.frames import FrameSource
 from ..core.projects import DEFAULT_LAYOUTS, Scene, SceneSlot, valid_layout
 from ..core import timer as timer_mod
 from ..core.sync import SyncGroup
-from .icons import ICON_PX, icon
+from .icons import ICON_PX, icon, set_icon
 from .layout_picker import LayoutPicker
 from .side_panels import PANEL_WIDTH, ScenesPanel, ToolsPanel
 from .video_pane import VideoPane
@@ -47,7 +48,8 @@ from .wheel import TimelineSlider
 MAX_VIEWS = 4
 MAIN_BAR_COLOUR = "#7a2cf0"
 SPEEDS = [("1×", 1.0), ("½×", 0.5), ("¼×", 0.25), ("⅒×", 0.1)]
-BOX_STYLE = "QFrame#box { border: 1px solid #4a4a52; border-radius: 5px; }"
+def box_style(t: theme.Theme) -> str:
+    return f"QFrame#box {{ border: 1px solid {t.border}; border-radius: 5px; }}"
 
 
 SAVE_DELAY_MS = 800  # scene changes are saved this long after the last change
@@ -151,11 +153,11 @@ class PlayerScreen(QWidget):
         self.overlay.setObjectName("overlay")
         self.overlay.setStyleSheet("QFrame#overlay { background: rgba(0, 0, 0, 150); border-radius: 5px; }")
         self.crop_btn = QToolButton()
-        self.crop_btn.setIcon(icon("crop"))
+        set_icon(self.crop_btn, "crop", on_video=True)  # sits on the video: always light
         self.crop_btn.setCheckable(True)
         self.crop_btn.clicked.connect(lambda _c=False: self._crop_clicked())
         self.split_btn = QToolButton()
-        self.split_btn.setIcon(icon("split"))
+        set_icon(self.split_btn, "split", on_video=True)
         self.split_btn.setToolTip("Split view: compare up to 4 clips")
         self.split_btn.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
         self.split_menu = QMenu(self.split_btn)
@@ -173,15 +175,21 @@ class PlayerScreen(QWidget):
             b.setIconSize(QSize(18, 18))
             b.setFocusPolicy(Qt.FocusPolicy.NoFocus)
             ol.addWidget(b)
+        theme.keep_dark(self.overlay, self.crop_btn, self.split_btn)
         self.video_area.installEventFilter(self)
+
 
         # --- transport (bottom left) ----------------------------------------
         self.icon_play = icon("play")
         self.icon_pause = icon("pause")
+        theme.on_change(self, lambda _t: self._restyle_icons())
 
-        def button(ico, tip, slot):
+        def button(name, tip, slot):
             b = QToolButton()
-            b.setIcon(ico)
+            if name == "play":
+                b.setIcon(self.icon_play)  # play / pause: kept up to date by _restyle_icons
+            else:
+                set_icon(b, name)
             b.setToolTip(tip)
             b.setFocusPolicy(Qt.FocusPolicy.NoFocus)
             b.setAutoRaise(True)
@@ -190,16 +198,16 @@ class PlayerScreen(QWidget):
             b.setFixedSize(ICON_PX + 10, ICON_PX + 10)
             return b
 
-        self.btn_start = button(icon("first"), "Start (Home)", self.to_start)
-        self.btn_back = button(icon("step_back"), "Back one frame (←, scroll, jog wheel)", lambda: self.step(-1))
-        self.btn_play = button(self.icon_play, "Play / pause (Space)", self.toggle_play)
-        self.btn_fwd = button(icon("step_fwd"), "Forward one frame (→, scroll, jog wheel)", lambda: self.step(1))
-        self.btn_end = button(icon("last"), "End (End)", self.to_end)
+        self.btn_start = button("first", "Start (Home)", self.to_start)
+        self.btn_back = button("step_back", "Back one frame (←, scroll, jog wheel)", lambda: self.step(-1))
+        self.btn_play = button("play", "Play / pause (Space)", self.toggle_play)
+        self.btn_fwd = button("step_fwd", "Forward one frame (→, scroll, jog wheel)", lambda: self.step(1))
+        self.btn_end = button("last", "End (End)", self.to_end)
         self.transport_buttons = [self.btn_start, self.btn_back, self.btn_play, self.btn_fwd, self.btn_end]
 
         transport = QFrame()
         transport.setObjectName("box")
-        transport.setStyleSheet(BOX_STYLE)
+        theme.styled(transport, box_style)
         transport.setFixedWidth(PANEL_WIDTH)
         tl = QHBoxLayout(transport)
         tl.setContentsMargins(4, 6, 4, 6)
@@ -231,7 +239,7 @@ class PlayerScreen(QWidget):
 
         bar_box = QFrame()
         bar_box.setObjectName("box")
-        bar_box.setStyleSheet(BOX_STYLE)
+        theme.styled(bar_box, box_style)
         bl = QHBoxLayout(bar_box)
         bl.setContentsMargins(12, 6, 10, 6)
         bl.addWidget(self.main_bar, 1)
@@ -981,6 +989,13 @@ class PlayerScreen(QWidget):
     def pause(self):
         self.timer.stop()
         self.btn_play.setIcon(self.icon_play)
+
+    def _restyle_icons(self):
+        # The colour scheme changed: play / pause icons in its colour.
+        self.icon_play = icon("play")
+        self.icon_pause = icon("pause")
+        if hasattr(self, "btn_play"):
+            self.btn_play.setIcon(self.icon_pause if self.timer.isActive() else self.icon_play)
 
     def _tick(self):
         lead = self.lead()

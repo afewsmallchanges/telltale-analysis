@@ -12,7 +12,7 @@ from PySide6.QtWidgets import QApplication
 
 from .ui.icons import ICON_DIR
 from .ui.main_window import APP_TITLE, MainWindow
-from .ui.theme import apply_dark_theme
+from .ui import theme
 
 APP_ID = "io.github.afewsmallchanges.TelltaleAnalysis"
 
@@ -38,7 +38,7 @@ def main(argv: list[str] | None = None) -> int:
     app = QApplication(argv)
     app.setApplicationName(APP_TITLE)
     app.setWindowIcon(QIcon(str(ICON_DIR / "telltale.svg")))
-    apply_dark_theme(app)
+    theme.apply()  # the saved colour scheme (File → Settings → Appearance)
     
     win = MainWindow()
     win.show()

@@ -12,6 +12,7 @@ from PySide6.QtGui import QColor, QPainter, QPen
 from PySide6.QtWidgets import QSizePolicy, QWidget
 
 from ..core.projects import MAX_CLIPS_PER_SCENE
+from . import theme
 
 GRID = 4          # 4 × 4 cells shown
 CELL = 26
@@ -19,10 +20,7 @@ GAP = 4
 PAD = 10
 LABEL_H = 26
 
-FREE = QColor(58, 58, 64)
-BLOCKED = QColor(36, 36, 40)
-LIT = QColor(122, 44, 240)
-CURRENT = QColor(242, 242, 245)
+LIT = QColor(122, 44, 240)   # purple, as the main timeline (other colours: theme.py)
 
 
 class LayoutPicker(QWidget):
@@ -80,6 +78,8 @@ class LayoutPicker(QWidget):
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         shown = self.hover or self.current
+        t = theme.current()
+        FREE, BLOCKED, CURRENT = QColor(t.picker_free), QColor(t.picker_blocked), QColor(t.strong)
         for r in range(GRID):
             for c in range(GRID):
                 rect = self._cell_rect(r, c)
@@ -99,6 +99,6 @@ class LayoutPicker(QWidget):
         rows, cols = shown
         n = rows * cols
         label = f"{rows} × {cols}  ·  {n} view{'' if n == 1 else 's'}"
-        p.setPen(QColor(220, 220, 226))
+        p.setPen(QColor(t.text))
         p.drawText(QRectF(0, self.height() - LABEL_H, self.width(), LABEL_H - 4),
                    Qt.AlignmentFlag.AlignCenter, label)

@@ -24,7 +24,8 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from .icons import icon
+from . import theme
+from .icons import set_icon
 from .jog_wheel import JogWheel
 from .library_screen import scene_summary
 
@@ -53,11 +54,21 @@ TOOLS = [  # (tool id, icon, tooltip)
     ("ellipse", "ellipse", "Circle / ellipse — drag across it; hold Shift for a circle"),
     ("pen", "pen", "Pen — draw freehand"),
 ]
-SEGMENT_STYLE = """
-    QToolButton { border: 1px solid #55555c; padding: 4px 0; background: #2a2a2f; }
-    QToolButton:checked { background: #7a2cf0; color: white; border-color: #7a2cf0; }
-    QToolButton:hover:!checked { background: #36363c; }
+def segment_style(t: theme.Theme) -> str:
+    return f"""
+    QToolButton {{ border: 1px solid {t.border}; padding: 4px 0; background: {t.control}; }}
+    QToolButton:checked {{ background: #7a2cf0; color: white; border-color: #7a2cf0; }}
+    QToolButton:hover:!checked {{ background: {t.control_hover}; }}
 """
+
+
+def swatch_style(colour: str, t: theme.Theme) -> str:
+    return (f"QToolButton {{ background: {colour}; border: 2px solid {t.border}; border-radius: 12px; }}"
+            f"QToolButton:checked {{ border: 3px solid {t.strong}; }}")
+
+
+def muted_style(t: theme.Theme) -> str:
+    return f"color: {t.muted};"
 
 
 def _segmented(parent: QWidget, options: list[tuple[str, str, str]], on_pick) -> tuple[QHBoxLayout, dict]:
@@ -75,7 +86,7 @@ def _segmented(parent: QWidget, options: list[tuple[str, str, str]], on_pick) ->
         b.setCheckable(True)
         b.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         b.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-        b.setStyleSheet(SEGMENT_STYLE)
+        theme.styled(b, segment_style)
         b.clicked.connect(lambda _c=False, v=value: on_pick(v))
         group.addButton(b)
         row.addWidget(b)
@@ -123,7 +134,7 @@ class ToolsPanel(QWidget):
         for tool_id, icon_name, tip in TOOLS:
             b = square(tip)
             b.setCheckable(True)
-            b.setIcon(icon(icon_name))
+            set_icon(b, icon_name)
             b.setIconSize(QSize(40, 40))
             b.clicked.connect(lambda checked, t=tool_id: self.set_tool(t if checked else None))
             self.tool_buttons[tool_id] = b
@@ -159,9 +170,7 @@ class ToolsPanel(QWidget):
             b.setCheckable(True)
             b.setFocusPolicy(Qt.FocusPolicy.NoFocus)
             b.setToolTip(name)
-            b.setStyleSheet(
-                f"QToolButton {{ background: {value}; border: 2px solid #4a4a52; border-radius: 12px; }}"
-                f"QToolButton:checked {{ border: 3px solid #f2f2f5; }}")
+            theme.styled(b, lambda t, v=value: swatch_style(v, t))
             b.clicked.connect(lambda _c=False, v=value: self.set_colour(v))
             colour_group.addButton(b)
             self.colour_buttons[value] = b
@@ -171,7 +180,7 @@ class ToolsPanel(QWidget):
         def history_button(text: str, icon_name: str, tip: str) -> QToolButton:
             b = QToolButton()
             b.setText(text)
-            b.setIcon(icon(icon_name))
+            set_icon(b, icon_name)
             b.setIconSize(QSize(18, 18))
             b.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
             b.setToolTip(tip)
@@ -254,7 +263,7 @@ class ScenesPanel(QWidget):
         self.title = _panel_title("Scenes")
         self.subtitle = QLabel()
         self.subtitle.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.subtitle.setStyleSheet("color: #a0a0a8;")
+        theme.styled(self.subtitle, muted_style)
         self.subtitle.setWordWrap(True)
 
         self.list = QListWidget()
@@ -288,7 +297,7 @@ class ScenesPanel(QWidget):
                                  "these clips, their sync and zoom.")
         self.quick_note.setWordWrap(True)
         self.quick_note.setAlignment(Qt.AlignmentFlag.AlignCenter)
-        self.quick_note.setStyleSheet("color: #a0a0a8;")
+        theme.styled(self.quick_note, muted_style)
         self.save_btn = QPushButton("Save as project…")
         self.save_btn.clicked.connect(lambda _c=False: self.saveQuickViewRequested.emit())
 

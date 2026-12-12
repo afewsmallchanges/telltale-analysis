@@ -65,6 +65,13 @@ class DrawingSettings(_Group):
     GROUP: ClassVar[str] = "drawing"
 
 
+@dataclass
+class AppearanceSettings(_Group):
+    colour_scheme: str = "system"     # "system", "light" or "dark"
+
+    GROUP: ClassVar[str] = "appearance"
+
+
 # Small values the UI remembers between sessions (e.g. last selected project).
 def ui_value(key: str, default=None):
     return _store().value(f"ui/{key}", default)
@@ -79,3 +86,4 @@ def set_ui_value(key: str, value):
 # The shared instances the app reads from.
 wheel = WheelSettings.load()
 drawing = DrawingSettings.load()
+appearance = AppearanceSettings.load()

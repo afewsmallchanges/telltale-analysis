@@ -11,6 +11,7 @@ from PySide6.QtGui import QColor, QPainter, QPen, QPolygonF, QWheelEvent
 from PySide6.QtWidgets import QSlider
 
 from .. import settings
+from . import theme
 
 NOTCH = 120  # Qt reports one mouse-wheel click as 120 units (fixed by Qt)
 
@@ -44,19 +45,21 @@ class WheelStepper:
 
 
 def slider_style(colour: str, thick: bool = False) -> str:
-    # Coloured progress bar look: filled in `colour` up to the handle.
+    # Coloured progress bar look: filled in `colour` up to the handle, in
+    # the current colour scheme (TimelineSlider.set_colour keeps it current).
+    t = theme.current()
     groove = 10 if thick else 6
     handle = 22 if thick else 14
     margin = (handle - groove) // 2
     return f"""
         QSlider::groove:horizontal {{
-            height: {groove}px; background: #3a3a40; border-radius: {groove // 2}px; }}
+            height: {groove}px; background: {t.groove}; border-radius: {groove // 2}px; }}
         QSlider::sub-page:horizontal {{
             background: {colour}; border-radius: {groove // 2}px; }}
         QSlider::handle:horizontal {{
-            background: #f2f2f5; border: 1px solid #55555c;
+            background: {t.handle}; border: 1px solid {t.handle_border};
             width: {handle}px; margin: -{margin}px 0; border-radius: {handle // 2}px; }}
-        QSlider::sub-page:horizontal:disabled {{ background: #55555c; }}
+        QSlider::sub-page:horizontal:disabled {{ background: {t.groove_disabled}; }}
     """
 
 
@@ -81,13 +84,25 @@ class TimelineSlider(QSlider):
         self.marker_tip = ""
         self._bar_tip = ""
         self._dragging_marker = False
+        self._colour: Optional[str] = None
+        self._thick = thick
         self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.setTracking(True)
         self.setMouseTracking(True)
+        theme.on_change(self, lambda _t: self._restyle())
         if colour:
-            self.setStyleSheet(slider_style(colour, thick))
+            self.set_colour(colour)
         if thick:
             self.setMinimumHeight(FLAG_H + 30)  # room for the marker flag above the bar
+
+    def set_colour(self, colour: str):
+        # The bar's fill colour (it keeps up with the colour scheme).
+        self._colour = colour
+        self._restyle()
+
+    def _restyle(self):
+        if self._colour:
+            self.setStyleSheet(slider_style(self._colour, self._thick))
 
     # --- value <-> position ---------------------------------------------------
     def x_for(self, value: int) -> float:

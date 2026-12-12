@@ -18,6 +18,7 @@ from PySide6.QtWidgets import (
 )
 
 from .. import settings
+from . import theme
 from .wheel import WheelStepper
 
 
@@ -41,10 +42,11 @@ class ScrollTestPad(QWidget):
 
     def paintEvent(self, _event):
         p = QPainter(self)
-        p.fillRect(self.rect(), QColor(10, 10, 12))
-        p.setPen(QColor(90, 90, 95))
+        t = theme.current()
+        p.fillRect(self.rect(), QColor(t.base))
+        p.setPen(QColor(t.border))
         p.drawRect(self.rect().adjusted(0, 0, -1, -1))
-        p.setPen(QColor(150, 150, 155))
+        p.setPen(QColor(t.muted))
         p.drawText(self.rect().adjusted(0, 8, 0, 0),
                    Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop,
                    "Scroll or swipe here to try it  (double-click to reset)")
@@ -52,7 +54,7 @@ class ScrollTestPad(QWidget):
         f.setPointSize(f.pointSize() + 14)
         f.setBold(True)
         p.setFont(f)
-        p.setPen(QColor(230, 230, 235))
+        p.setPen(QColor(t.text))
         p.drawText(self.rect().adjusted(0, 20, 0, 0), Qt.AlignmentFlag.AlignCenter,
                    f"frame {self.frame:+d}")
 
@@ -149,9 +151,30 @@ class SettingsDialog(QDialog):
         draw_layout.addLayout(draw_form)
         draw_layout.addStretch()
 
+        # Appearance tab: colour scheme, shown straight away (Cancel puts it back)
+        self._original_scheme = theme.mode()
+        self.scheme = QComboBox()
+        for value, label in theme.MODES.items():
+            self.scheme.addItem(label, value)
+        self.scheme.setCurrentIndex(max(0, self.scheme.findData(self._original_scheme)))
+        self.scheme.currentIndexChanged.connect(
+            lambda _i: theme.apply(str(self.scheme.currentData())))
+        scheme_note = QLabel("System follows your computer's light / dark setting, and "
+                             "changes when it does. The video area stays dark in both.")
+        scheme_note.setWordWrap(True)
+        scheme_note.setStyleSheet("color: gray;")
+        look_form = QFormLayout()
+        look_form.addRow("Colour scheme:", self.scheme)
+        look_tab = QWidget()
+        look_layout = QVBoxLayout(look_tab)
+        look_layout.addLayout(look_form)
+        look_layout.addWidget(scheme_note)
+        look_layout.addStretch()
+
         tabs = QTabWidget()
         tabs.addTab(scroll_tab, "Scroll && jog wheel")
         tabs.addTab(draw_tab, "Drawing")
+        tabs.addTab(look_tab, "Appearance")
 
         layout = QVBoxLayout(self)
         layout.addWidget(tabs)
@@ -182,6 +205,7 @@ class SettingsDialog(QDialog):
         self.jog.setValue(d.jog_degrees_per_frame)
         self.hold.setValue(settings.DrawingSettings().hold_seconds)
         self.thickness.setValue(settings.DrawingSettings().line_width)
+        self.scheme.setCurrentIndex(self.scheme.findData(settings.AppearanceSettings().colour_scheme))
 
     def accept(self):
         self._apply_live()
@@ -189,9 +213,13 @@ class SettingsDialog(QDialog):
         settings.drawing.hold_seconds = round(self.hold.value(), 1)
         settings.drawing.line_width = self.thickness.value()
         settings.drawing.save()
+        settings.appearance.colour_scheme = str(self.scheme.currentData())
+        settings.appearance.save()
         super().accept()
 
     def reject(self):
         settings.wheel.update_from(self._original)
         settings.drawing.update_from(self._original_drawing)
+        if str(self.scheme.currentData()) != self._original_scheme:
+            theme.apply(self._original_scheme)  # undo the preview
         super().reject()

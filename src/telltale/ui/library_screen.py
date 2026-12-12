@@ -44,6 +44,7 @@ from ..core.boards import BoardInfo, BoardLibrary
 from ..core.clip import ClipInfo
 from ..core.library import Library
 from ..core.projects import DEFAULT_LAYOUTS, MAX_CLIPS_PER_SCENE, Project, ProjectStore, Scene
+from . import theme
 from .icons import icon
 
 ALL_CLIPS = "__all__"           # sidebar entry id for "All clips"
@@ -118,8 +119,9 @@ def scene_icon(clips: list, rows: int = 0, cols: int = 0) -> QIcon:
     # A scene's thumbnail: its clips' (or boards') pictures laid out like its
     # views (rows × cols), with "+" for empty views.
     w, h = THUMB_SIZE.width() * 2, THUMB_SIZE.height() * 2  # drawn at 2x for sharpness
+    t = theme.current()
     pm = QPixmap(w, h)
-    pm.fill(QColor(16, 16, 18))
+    pm.fill(QColor(t.video_bg))  # like the views in the player
     p = QPainter(pm)
     p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
     if rows * cols != len(clips) or not clips:
@@ -135,7 +137,8 @@ def scene_icon(clips: list, rows: int = 0, cols: int = 0) -> QIcon:
             p.drawPixmap(int(cell.x() + (cell.width() - scaled.width()) / 2),
                          int(cell.y() + (cell.height() - scaled.height()) / 2), scaled)
         else:
-            p.setPen(QPen(QColor(90, 90, 98), 2, Qt.PenStyle.DashLine))
+            # p.setPen(QPen(QColor(90, 90, 98), 2, Qt.PenStyle.DashLine))
+            p.setPen(QPen(QColor(t.add), 2, Qt.PenStyle.DashLine))  # like an empty view's "+"
             p.drawRect(cell.adjusted(6, 6, -6, -6))
             f = p.font()
             f.setPixelSize(int(min(cell.width(), cell.height()) * 0.35))
@@ -440,8 +443,9 @@ class LibraryScreen(QWidget):
         # Shown above the tabs for an unloaded project.
         self.unloaded_bar = QWidget()
         self.unloaded_bar.setObjectName("unloadedBar")
-        self.unloaded_bar.setStyleSheet(
-            "#unloadedBar { background: #2a2a30; border: 1px solid #44444c; border-radius: 6px; }")
+        theme.styled(self.unloaded_bar, lambda t: (
+            f"#unloadedBar {{ background: {t.card}; border: 1px solid {t.card_border};"
+            " border-radius: 6px; }"))
         self.unloaded_icon = QLabel()
         self.unloaded_icon.setPixmap(icon("project_unloaded").pixmap(QSize(22, 22)))
         self.unloaded_text = QLabel()
@@ -476,6 +480,7 @@ class LibraryScreen(QWidget):
         split.setSizes([230, 900])
         split.setChildrenCollapsible(False)
 
+        theme.on_change(self, lambda _t: self._show_entry(), now=False)
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.addWidget(split)
