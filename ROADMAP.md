@@ -14,16 +14,17 @@ Features currently implemented
 - [] Improved touchscreen support
 - [] Basic pre-import video trim tools (to help save space)
 - Tools:
-    - Persistent video timestamps
-    - Time Loop: play a segment over and over again
-    - multi-timer support, at least 1 timer per clip, rather than 1 timer per scene
-    - additional shapes (increased default set)
-    - tool setting tab while drawing (quickly adjust hold time, thickness, color of existing drawings)
+    - [] Persistent video timestamps
+    - [] Time Loop: play a segment over and over again
+    - [] multi-timer support, at least 1 timer per clip, rather than 1 timer per scene
+    - [] additional shapes (increased default set)
+    - [] tool setting tab while drawing (quickly adjust hold time, thickness, color of existing drawings)
 
 - UI tweaks:
-    - crop tool button re-location
-    - natural action button locations (particularly for import windows)
-    - tabbed shortcuts / tutorial page
+    - [] crop tool button re-location
+    - [] natural action button locations (particularly for import windows)
+    - [] tabbed shortcuts / tutorial page
+    - [] light / dark / system
 
 ## Moonshot goals
 - [] object / edge detection for point tracking
