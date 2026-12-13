@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Callable, Optional
 
 from PySide6.QtCore import Qt, QUrl
-from PySide6.QtGui import QAction, QDesktopServices, QKeySequence, QShortcut
+from PySide6.QtGui import QAction, QActionGroup, QDesktopServices, QKeySequence, QShortcut
 from PySide6.QtWidgets import (
     QApplication,
     QFileDialog,
@@ -21,12 +21,13 @@ from PySide6.QtWidgets import (
     QStackedWidget,
 )
 
+from .. import settings
 from ..core import paths, storage, timebase
 from ..core.boards import IMAGE_EXTENSIONS, BoardInfo, BoardLibrary, ImportFailed
 from ..core.clip import ClipInfo
 from ..core.library import Library, clip_id
 from ..core.projects import MAX_CLIPS_PER_SCENE, ProjectStore
-from . import help_dialogs
+from . import help_dialogs, theme
 from .import_worker import ImportWorker, LoadWorker
 from .dialogs import ClipPickerDialog, ask_choice, ask_name
 from .library_screen import LibraryScreen, format_bytes, plural, scene_icon, scene_items
@@ -105,6 +106,7 @@ class MainWindow(QMainWindow):
         self._build_player_shortcuts()
         # Connected after the menus exist, as it updates them.
         self.stack.currentChanged.connect(lambda _i: self._update_state())
+        theme.on_change(self, lambda _t: self._refresh_scenes_panel(), now=False)
         self.show_library()
 
     # --- menus --------------------------------------------------------------
@@ -159,6 +161,18 @@ class MainWindow(QMainWindow):
         self.act_player = self._action(view_menu, "&Player", self.show_player, "Ctrl+2")
         view_menu.addSeparator()
         self._action(view_menu, "&Full screen", self.toggle_fullscreen, "F11")
+        scheme_menu = view_menu.addMenu("&Colour scheme")
+        scheme_group = QActionGroup(self)
+        scheme_group.setExclusive(True)
+        self.scheme_actions: dict[str, QAction] = {}
+        for value, label in theme.MODES.items():
+            a = QAction(label, self)
+            a.setCheckable(True)
+            a.triggered.connect(lambda _c=False, v=value: self.set_colour_scheme(v))
+            scheme_group.addAction(a)
+            scheme_menu.addAction(a)
+            self.scheme_actions[value] = a
+        self._sync_scheme_actions()
 
         help_menu = mb.addMenu("&Help")
         self._action(help_menu, "&Keyboard shortcuts", lambda: help_dialogs.show_shortcuts(self), "F1")
@@ -915,6 +929,18 @@ class MainWindow(QMainWindow):
     def open_settings(self):
         self.player.pause()
         SettingsDialog(self).exec()
+        self._sync_scheme_actions()  # the colour scheme may have changed there
+
+    def set_colour_scheme(self, mode: str):
+        # View -> Colour scheme: System / Light / Dark, applied straight away and kept.
+        settings.appearance.colour_scheme = mode
+        settings.appearance.save()
+        theme.apply()
+        self._sync_scheme_actions()
+
+    def _sync_scheme_actions(self):
+        for value, a in self.scheme_actions.items():
+            a.setChecked(value == theme.mode())
 
     def open_data_folder(self):
         QDesktopServices.openUrl(QUrl.fromLocalFile(str(paths.data_dir())))

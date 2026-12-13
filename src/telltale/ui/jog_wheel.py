@@ -13,12 +13,8 @@ from PySide6.QtGui import QColor, QPainter, QPainterPath, QPen, QPolygonF
 from PySide6.QtWidgets import QSizePolicy, QWidget
 
 from .. import settings
+from . import theme
 from .wheel import WheelStepper
-
-FACE = QColor(58, 58, 64)
-RIM = QColor(110, 110, 118)
-KNOB = QColor(150, 150, 158)
-ARROWS = QColor(160, 160, 168)
 
 
 class JogWheel(QWidget):
@@ -103,6 +99,9 @@ class JogWheel(QWidget):
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
         c, r = self._dial()
+        t = theme.current()
+        ARROWS, FACE, RIM, KNOB = (QColor(t.jog_arrows), QColor(t.jog_face),
+                                   QColor(t.jog_rim), QColor(t.jog_knob))
 
         # Curved double arrow above the dial
         arc_r = r + 9

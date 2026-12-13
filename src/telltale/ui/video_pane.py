@@ -8,6 +8,10 @@
 # later will sit in the same video-pixel coordinates, so they stay attached
 # to the picture when zooming or resizing.
 
+# The bars around the picture follow the scheme (black / white), but the
+# controls drawn on top of the video (timer badge, crop and split buttons)
+# stay dark in both, so they look the same over any footage.
+
 from __future__ import annotations
 
 from typing import Optional
@@ -35,8 +39,9 @@ from ..core.boards import BoardInfo
 from ..core.clip import ClipInfo
 from ..core.frames import FrameSource
 from .drawing_layer import Z_DRAWINGS, DrawingLayer, make_item
-from .icons import icon
-from .wheel import TimelineSlider, WheelStepper, slider_style
+from . import theme
+from .icons import icon, set_icon
+from .wheel import TimelineSlider, WheelStepper
 
 # One colour per pane, used for its border and its sync bar (red, blue, green, amber).
 PANE_COLOURS = ["#e5322d", "#1e9be0", "#3fb950", "#f0a020"]
@@ -62,7 +67,7 @@ class PaneView(QGraphicsView):
         self._frame_item.setTransformationMode(Qt.TransformationMode.SmoothTransformation)
         self._scene.addItem(self._frame_item)
 
-        self.setBackgroundBrush(QColor(0, 0, 0))
+        theme.on_change(self, lambda t: self.setBackgroundBrush(QColor(t.video_bg)))
         self.setFrameShape(QFrame.Shape.NoFrame)
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
@@ -97,7 +102,7 @@ class PaneView(QGraphicsView):
         # something to clear. Away from the tools so it isn't hit by accident.
         self.clear_btn = QToolButton(self.viewport())
         self.clear_btn.setText("Clear Drawings")
-        self.clear_btn.setIcon(icon("clear"))
+        self.clear_btn.setIcon(icon("clear", on_video=True))  # on the video, fixed colours
         self.clear_btn.setIconSize(QSize(18, 18))
         self.clear_btn.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
         self.clear_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
@@ -361,16 +366,16 @@ class VideoPane(QFrame):
         self.add_btn.setFixedSize(110, 110)
         self.add_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.add_btn.setToolTip("Add a clip from this project or the full library, or a board")
-        self.add_btn.setStyleSheet(
-            "QToolButton { color: #8a8a92; background: transparent; font-size: 48pt;"
-            " border: 2px dashed #4a4a52; border-radius: 10px; }"
-            "QToolButton:hover { color: #f2f2f5; border-color: #8a8a92; }")
+        theme.styled(self.add_btn, lambda t: (
+            f"QToolButton {{ color: {t.add}; background: transparent; font-size: 48pt;"
+            f" border: 2px dashed {t.border}; border-radius: 10px; }}"
+            f"QToolButton:hover {{ color: {t.add_hover}; border-color: {t.add}; }}"))
         self.add_btn.clicked.connect(lambda _c=False: self.addRequested.emit())
         add_label = QLabel("Add a clip or board")
-        add_label.setStyleSheet("color: #8a8a92;")
+        theme.styled(add_label, lambda t: f"color: {t.add};")
         add_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self.placeholder = QFrame()
-        self.placeholder.setStyleSheet("QFrame { background: #101012; }")
+        theme.styled(self.placeholder, lambda t: f"QFrame {{ background: {t.empty_view}; }}")
         pl = QVBoxLayout(self.placeholder)
         pl.addStretch()
         pl.addWidget(self.add_btn, 0, Qt.AlignmentFlag.AlignHCenter)
@@ -384,7 +389,7 @@ class VideoPane(QFrame):
 
         # Header (split view only)
         self.close_btn = QToolButton()
-        self.close_btn.setIcon(icon("close"))
+        set_icon(self.close_btn, "close")
         self.close_btn.setIconSize(QSize(12, 12))
         self.close_btn.setAutoRaise(True)
         self.close_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
@@ -405,7 +410,7 @@ class VideoPane(QFrame):
         mono = QFont("monospace")
         mono.setStyleHint(QFont.StyleHint.Monospace)
         self.sync_label.setFont(mono)
-        self.sync_label.setStyleSheet("color: #a0a0a8;")
+        theme.styled(self.sync_label, lambda t: f"color: {t.muted};")
         self.sync_row = QFrame()
         sl = QHBoxLayout(self.sync_row)
         sl.setContentsMargins(6, 4, 6, 2)
@@ -427,7 +432,7 @@ class VideoPane(QFrame):
     def set_index(self, index: int):
         self.index = index
         self.colour = PANE_COLOURS[index]
-        self.sync_bar.setStyleSheet(slider_style(self.colour))
+        self.sync_bar.set_colour(self.colour)
         self._update_border()
 
     def set_split(self, on: bool):
