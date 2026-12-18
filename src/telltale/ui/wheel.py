@@ -4,9 +4,10 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 from typing import Callable, Optional
 
-from PySide6.QtCore import QPointF, Qt, Signal
+from PySide6.QtCore import QPointF, QRectF, Qt, Signal
 from PySide6.QtGui import QColor, QPainter, QPen, QPolygonF, QWheelEvent
 from PySide6.QtWidgets import QSlider
 
@@ -63,27 +64,45 @@ def slider_style(colour: str, thick: bool = False) -> str:
     """
 
 
-MARKER_FILL = QColor("#ff6a00")
+MARKER_FILL = QColor("#ff6a00")    # the timer's zero flag (orange)
 MARKER_EDGE = QColor("#b34700")
-FLAG_W, FLAG_H = 14, 14   # the marker's flag, above the bar
+FLAG_W, FLAG_H = 14, 14   # a marker's tab, above the bar
+
+
+@dataclass
+class Marker:
+    value: int                 # position on the bar
+    fill: QColor
+    edge: QColor
+    shape: str = "flag"        # "flag" (centred on its line), "start" (tab to the
+                               # right of its line) or "end" (tab to the left)
+    tip: str = ""
 
 
 class TimelineSlider(QSlider):
     # Horizontal scrubber. Its scroll wheel steps frames like the picture.
-    # Can show a draggable marker flag (the timer's zero).
+    # Can show draggable markers (the timer's zero, the loop's start and end)
+    # and a shaded band (the loop).
+    #
+    # It paints itself, bottom to top: the grey bar, the band, the markers,
+    # then the coloured part up to the playhead and the playhead, so the
+    # markers show over the part still to play but never hide the playhead.
+    # The style sheet still sets the handle's size, which Qt uses for
+    # clicking and dragging it.
 
-    markerMoved = Signal(int)
+    markerMoved = Signal(str, int)     # marker key, new position
 
     def __init__(self, on_steps: Callable[[int], None], colour: Optional[str] = None,
                  thick: bool = False, parent=None):
         super().__init__(Qt.Orientation.Horizontal, parent)
         self._on_steps = on_steps
         self._wheel = WheelStepper()
-        self._handle_px = 22 if thick else 14   # matches slider_style
-        self.marker: Optional[int] = None
-        self.marker_tip = ""
+        self._groove_px = 10 if thick else 6    # matches slider_style
+        self._handle_px = 22 if thick else 14
+        self.markers: dict[str, Marker] = {}
+        self.band: Optional[tuple[int, int, QColor]] = None
         self._bar_tip = ""
-        self._dragging_marker = False
+        self._dragging: Optional[str] = None
         self._colour: Optional[str] = None
         self._thick = thick
         self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
@@ -93,7 +112,7 @@ class TimelineSlider(QSlider):
         if colour:
             self.set_colour(colour)
         if thick:
-            self.setMinimumHeight(FLAG_H + 30)  # room for the marker flag above the bar
+            self.setMinimumHeight(FLAG_H + 30)  # room for marker tabs above the bar
 
     def set_colour(self, colour: str):
         # The bar's fill colour (it keeps up with the colour scheme).
@@ -118,19 +137,40 @@ class TimelineSlider(QSlider):
         v = lo + (x - self._handle_px / 2) * (hi - lo) / span
         return max(lo, min(hi, round(v)))
 
-    # --- marker -----------------------------------------------------------------
-    def set_marker(self, value: Optional[int], tip: str = ""):
-        # Show the flag at `value` (None hides it).
-        if value is not None and not (self.minimum() <= value <= self.maximum()):
-            value = None  # outside the clips
-        self.marker = value
-        self.marker_tip = tip
+    # --- markers and band ---------------------------------------------------------
+    def set_marker(self, key: str, value: Optional[int], tip: str = "",
+                   fill: QColor = MARKER_FILL, edge: QColor = MARKER_EDGE, shape: str = "flag"):
+        # Show marker `key` at `value`; None (or outside the bar) hides it.
+        if value is None or not (self.minimum() <= value <= self.maximum()):
+            if self.markers.pop(key, None) is not None:
+                self.update()
+            return
+        self.markers[key] = Marker(value, QColor(fill), QColor(edge), shape, tip)
         self.update()
 
-    def _on_flag(self, x: float, y: float) -> bool:
-        if self.marker is None:
-            return False
-        return abs(x - self.x_for(self.marker)) <= FLAG_W / 2 + 3 and y <= FLAG_H + 4
+    def set_band(self, lo: Optional[int], hi: Optional[int] = None,
+                 colour: Optional[QColor] = None):
+        # Shade the bar between two positions (lo None: no band).
+        self.band = None if lo is None or hi is None else (lo, hi, QColor(colour))
+        self.update()
+
+    def _tab_span(self, m: Marker) -> tuple[float, float]:
+        x = self.x_for(m.value)
+        if m.shape == "start":
+            return x - 1, x + FLAG_W * 0.8
+        if m.shape == "end":
+            return x - FLAG_W * 0.8, x + 1
+        return x - FLAG_W / 2, x + FLAG_W / 2
+
+    def _marker_at(self, x: float, y: float) -> Optional[str]:
+        # The marker whose tab is under (x, y); the one drawn last wins.
+        if y > FLAG_H + 4:
+            return None
+        for key in reversed(list(self.markers)):
+            left, right = self._tab_span(self.markers[key])
+            if left - 3 <= x <= right + 3:
+                return key
+        return None
 
     # --- mouse --------------------------------------------------------------------
     def wheelEvent(self, event: QWheelEvent):
@@ -141,33 +181,35 @@ class TimelineSlider(QSlider):
 
     def mousePressEvent(self, event):
         x, y = event.position().x(), event.position().y()
-        if event.button() == Qt.MouseButton.LeftButton and self._on_flag(x, y):
-            self._dragging_marker = True
-            event.accept()
-            return
-        # Jump straight to the clicked point instead of paging.
-        if event.button() == Qt.MouseButton.LeftButton and self.maximum() > self.minimum():
-            self.setValue(self.value_at(x))
+        if event.button() == Qt.MouseButton.LeftButton:
+            key = self._marker_at(x, y)
+            if key is not None:
+                self._dragging = key
+                event.accept()
+                return
+            # Jump straight to the clicked point instead of paging.
+            if self.maximum() > self.minimum():
+                self.setValue(self.value_at(x))
         super().mousePressEvent(event)
 
     def mouseMoveEvent(self, event):
         x, y = event.position().x(), event.position().y()
-        if self._dragging_marker:
+        if self._dragging is not None:
+            m = self.markers.get(self._dragging)
             v = self.value_at(x)
-            if v != self.marker:
-                self.marker = v
-                self.update()
-                self.markerMoved.emit(v)
+            if m is not None and v != m.value:
+                self.markerMoved.emit(self._dragging, v)  # the owner moves it (it may limit it)
             event.accept()
             return
-        tip = self.marker_tip if self._on_flag(x, y) else self._bar_tip
+        key = self._marker_at(x, y)
+        tip = self.markers[key].tip if key is not None else self._bar_tip
         if tip != self.toolTip():
             self.setToolTip(tip)
         super().mouseMoveEvent(event)
 
     def mouseReleaseEvent(self, event):
-        if self._dragging_marker:
-            self._dragging_marker = False
+        if self._dragging is not None:
+            self._dragging = None
             event.accept()
             return
         super().mouseReleaseEvent(event)
@@ -178,17 +220,50 @@ class TimelineSlider(QSlider):
 
     # --- drawing --------------------------------------------------------------
     def paintEvent(self, event):
-        super().paintEvent(event)
-        if self.marker is None:
-            return
-        x = self.x_for(self.marker)
+        t = theme.current()
+        g = self._groove_px
+        cy = self.height() / 2
+        bar = QRectF(0, cy - g / 2, self.width(), g)
         p = QPainter(self)
         p.setRenderHint(QPainter.RenderHint.Antialiasing)
-        p.setPen(QPen(MARKER_FILL, 2))
-        p.drawLine(QPointF(x, FLAG_H - 2), QPointF(x, self.height() / 2 + 8))
-        p.setPen(QPen(MARKER_EDGE, 1.5))
-        p.setBrush(MARKER_FILL)
-        h = FLAG_W / 2
-        p.drawPolygon(QPolygonF([QPointF(x - h, 1), QPointF(x + h, 1), QPointF(x + h, FLAG_H * 0.55),
-                                 QPointF(x, FLAG_H), QPointF(x - h, FLAG_H * 0.55)]))
+        p.setPen(Qt.PenStyle.NoPen)
+
+        # 1. The grey bar, and the band on it
+        p.setBrush(QColor(t.groove))
+        p.drawRoundedRect(bar, g / 2, g / 2)
+        if self.band is not None:
+            lo, hi, colour = self.band
+            x0, x1 = sorted((self.x_for(lo), self.x_for(hi)))
+            p.setBrush(colour)
+            p.drawRect(QRectF(x0, bar.top(), max(1.0, x1 - x0), g))
+
+        # 2. Markers: a line through the bar and a tab above it
+        for m in self.markers.values():
+            x = self.x_for(m.value)
+            p.setPen(QPen(m.fill, 2))
+            p.drawLine(QPointF(x, FLAG_H - 2), QPointF(x, cy + g / 2 + 4))
+            p.setPen(QPen(m.edge, 1.5))
+            p.setBrush(m.fill)
+            w, h = FLAG_W * 0.8, FLAG_H
+            if m.shape == "start":      # tab to the right, sloping into the line
+                pts = [(x, 1), (x + w, 1), (x + w, h * 0.55), (x, h)]
+            elif m.shape == "end":      # tab to the left
+                pts = [(x - w, 1), (x, 1), (x, h), (x - w, h * 0.55)]
+            else:                       # flag centred on the line
+                half = FLAG_W / 2
+                pts = [(x - half, 1), (x + half, 1), (x + half, h * 0.55), (x, h), (x - half, h * 0.55)]
+            p.drawPolygon(QPolygonF([QPointF(a, b) for a, b in pts]))
+            p.setPen(Qt.PenStyle.NoPen)
+
+        # 3. The part already played, in the bar's colour, over the markers
+        x = self.x_for(self.value())
+        fill = QColor(self._colour or t.accent) if self.isEnabled() else QColor(t.groove_disabled)
+        p.setBrush(fill)
+        p.drawRoundedRect(QRectF(0, bar.top(), max(g, x), g), g / 2, g / 2)
+
+        # 4. The playhead on top of everything
+        r = self._handle_px / 2 - 0.5
+        p.setPen(QPen(QColor(t.handle_border), 1))
+        p.setBrush(QColor(t.handle))
+        p.drawEllipse(QPointF(x, cy), r, r)
         p.end()

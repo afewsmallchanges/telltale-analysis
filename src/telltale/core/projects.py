@@ -25,6 +25,7 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Iterable, Optional
 
+from . import loop as loop_mod
 from . import paths
 from . import timer as timer_mod
 from .drawings import Drawing
@@ -80,6 +81,7 @@ class Scene:
     time: str = "0"                                          # where the scene clock was left
     active: int = 0                                          # selected view
     timer: Optional[dict] = None                             # {"mode": "dn"|"up"|"du", "zero": scene time}
+    loop: Optional[dict] = None                              # {"start", "end": scene times, "on": bool}    
     created_at: str = ""
     modified_at: str = ""
 
@@ -104,6 +106,8 @@ class Scene:
         scene.active = max(0, min(int(scene.active), scene.views - 1))
         parsed = timer_mod.parse(scene.timer)
         scene.timer = {"mode": parsed[0], "zero": str(parsed[1])} if parsed else None
+        looped = loop_mod.parse(scene.loop)
+        scene.loop = looped.to_dict() if looped else None
         return scene
 
 

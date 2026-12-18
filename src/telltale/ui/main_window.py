@@ -204,6 +204,9 @@ class MainWindow(QMainWindow):
             "F": self.toggle_fullscreen,
             "Backspace": p.delete_selected_drawing,
             "T": p.set_timer_zero_here,
+            "L": p.toggle_loop,
+            "I": p.set_loop_start_here,
+            "O": p.set_loop_end_here,
         }
         for n in range(1, 5):  # Ctrl+Shift+1..4: number of views
             keys[f"Ctrl+Shift+{n}"] = lambda n=n: p.set_view_count(n)

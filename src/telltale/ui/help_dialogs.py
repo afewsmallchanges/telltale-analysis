@@ -61,6 +61,12 @@ SHORTCUTS = [
         ("Move the zero", "Drag the orange flag on the main timeline"),
         ("Zero at this frame", "T (starts the timer if it's off)"),
     ]),
+    ("Loop", [
+        ("Loop on / off", "L, or the loop button by the timeline"),
+        ("Loop starts / ends at this frame", "I / O (turns looping on)"),
+        ("Move the start or end", "Drag the teal tabs on the main timeline"),
+        ("Loop everything, or clear it", "The loop button's arrow"),
+    ]),
     ("Split view", [
         ("Choose a layout", "Split button, then pick rows × columns"),
         ("1, 2, 3 or 4 views (usual layouts)", "Ctrl+Shift+1…4"),

@@ -18,7 +18,7 @@ from fractions import Fraction
 from typing import Optional
 
 from PySide6.QtCore import QEvent, QSize, Qt, QTimer, Signal
-from PySide6.QtGui import QFont
+from PySide6.QtGui import QFont, QColor
 from PySide6.QtWidgets import (
     QComboBox,
     QFrame,
@@ -37,6 +37,7 @@ from ..core.boards import BoardInfo, load_image
 from ..core.clip import ClipInfo
 from ..core.frames import FrameSource
 from ..core.projects import DEFAULT_LAYOUTS, Scene, SceneSlot, valid_layout
+from ..core import loop as loop_mod
 from ..core import timer as timer_mod
 from ..core.sync import SyncGroup
 from .icons import ICON_PX, icon, set_icon
@@ -47,7 +48,11 @@ from .wheel import TimelineSlider
 
 MAX_VIEWS = 4
 MAIN_BAR_COLOUR = "#7a2cf0"
+LOOP_FILL = QColor("#14b8c4")      # loop start / end tabs (teal: not the timer's orange)
+LOOP_EDGE = QColor("#0b7680")
+LOOP_BAND = QColor(20, 184, 196, 90)   # the looped stretch, shaded on the timeline
 SPEEDS = [("1×", 1.0), ("½×", 0.5), ("¼×", 0.25), ("⅒×", 0.1)]
+
 def box_style(t: theme.Theme) -> str:
     return f"QFrame#box {{ border: 1px solid {t.border}; border-radius: 5px; }}"
 
@@ -75,6 +80,8 @@ class PlayerScreen(QWidget):
         # Timer: mode ("dn" / "up" / "du") and its zero on the scene clock
         self.timer_mode: Optional[str] = None
         self.timer_zero = Fraction(0)
+        # Loop playback: start / end on the scene clock (core/loop.py)
+        self.loop: Optional[loop_mod.Loop] = None
 
         self.timer = QTimer(self)
         self.timer.setTimerType(Qt.TimerType.PreciseTimer)
@@ -220,8 +227,31 @@ class PlayerScreen(QWidget):
         # --- main timeline (bottom centre) ----------------------------------
         self.main_bar = TimelineSlider(self.step, colour=MAIN_BAR_COLOUR, thick=True)
         self.main_bar.set_bar_tip("Main timeline: moves every clip together")
-        self.main_bar.markerMoved.connect(self._timer_flag_moved)
+        self.main_bar.markerMoved.connect(self._marker_moved)
         self.main_bar.valueChanged.connect(self._main_bar_moved)
+
+        # Loop: click to turn looping on / off; the arrow has the other options
+        self.loop_btn = QToolButton()
+        set_icon(self.loop_btn, "loop")
+        self.loop_btn.setCheckable(True)
+        self.loop_btn.setAutoRaise(True)
+        self.loop_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.loop_btn.setIconSize(QSize(20, 20))
+        self.loop_btn.setToolTip("Loop playback (L). Set its start and end with I and O,\n"
+                                 "or drag the teal tabs on the timeline")
+        self.loop_btn.setPopupMode(QToolButton.ToolButtonPopupMode.MenuButtonPopup)
+        self.loop_btn.clicked.connect(lambda _c=False: self.toggle_loop())
+        loop_menu = QMenu(self.loop_btn)
+        loop_menu.addAction("Set loop start here  (I)").triggered.connect(
+            lambda _c=False: self.set_loop_start_here())
+        loop_menu.addAction("Set loop end here  (O)").triggered.connect(
+            lambda _c=False: self.set_loop_end_here())
+        loop_menu.addAction("Loop the whole timeline").triggered.connect(
+            lambda _c=False: self.loop_everything())
+        loop_menu.addSeparator()
+        self.act_loop_clear = loop_menu.addAction("Clear loop")
+        self.act_loop_clear.triggered.connect(lambda _c=False: self.clear_loop())
+        self.loop_btn.setMenu(loop_menu)
 
         self.speed_box = QComboBox()
         self.speed_box.setFocusPolicy(Qt.FocusPolicy.NoFocus)
@@ -244,6 +274,8 @@ class PlayerScreen(QWidget):
         bl.setContentsMargins(12, 6, 10, 6)
         bl.addWidget(self.main_bar, 1)
         bl.addSpacing(8)
+        bl.addWidget(self.loop_btn)
+        bl.addWidget(self.speed_box)
         bl.addWidget(self.speed_box)
         bl.addWidget(self.readout)
 
@@ -303,12 +335,12 @@ class PlayerScreen(QWidget):
         self.active = 0
         self._jog_last = None
         self.timer_mode = None
+        self.loop = None
         self._relayout()
         self.refresh()
         self.activeClipChanged.emit()
 
-    def load_scene(self, scene: Scene, clips: dict[str, ClipInfo],
-                   boards: Optional[dict[str, BoardInfo]] = None):
+    def load_scene(self, scene: Scene, clips: dict[str, ClipInfo], boards: Optional[dict[str, BoardInfo]] = None):
         # Show a saved scene: its views, clips, boards, sync, zoom and position.
         # `clips` / `boards`: the libraries by id (missing ones show as empty views).
         self.clear()
@@ -331,6 +363,7 @@ class PlayerScreen(QWidget):
         self.active = min(scene.active, self.views_shown - 1)
         saved_timer = timer_mod.parse(scene.timer)
         self.timer_mode, self.timer_zero = saved_timer if saved_timer else (None, Fraction(0))
+        self.loop = loop_mod.parse(scene.loop)
         self._relayout()
         self.refresh()
         self._loading = False
@@ -353,6 +386,7 @@ class PlayerScreen(QWidget):
         scene.time = str(self.sync.time)
         scene.active = self.active
         scene.timer = ({"mode": self.timer_mode, "zero": str(self.timer_zero)} if self.timer_mode else None)
+        scene.loop = self.loop.to_dict() if self.loop else None
 
     def _changed(self):
         if self.saving and not self._loading:
@@ -765,12 +799,20 @@ class PlayerScreen(QWidget):
         self.timer_mode = None
         self.refresh()
 
-    def _timer_flag_moved(self, position: int):
-        # The orange flag was dragged to `position` (in the lead clip's frames).
+    def _marker_moved(self, key: str, position: int):
         lead = self.lead()
-        if lead is None or self.timer_mode is None:
+        if lead is None:
             return
-        self.timer_zero = self.sync.lead_time(lead, position)
+        t = self.sync.lead_time(lead, position)
+        gap = 1 / self.sync.tracks[lead].rate  # the loop is at least one frame long
+        if key == "timer" and self.timer_mode is not None:
+            self.timer_zero = t
+        elif key == "loop_start" and self.loop is not None:
+            self.loop = loop_mod.move_start(self.loop, t, gap)
+        elif key == "loop_end" and self.loop is not None:
+            self.loop = loop_mod.move_end(self.loop, t, gap)
+        else:
+            return
         self.refresh()
 
     def _timer_badge_toggled(self, on: bool):
@@ -793,14 +835,14 @@ class PlayerScreen(QWidget):
         self.act_timer_off.setEnabled(self.timer_mode is not None)
         if not active:
             button.setText("Timer\n—")
-            self.main_bar.set_marker(None)
+            self.main_bar.set_marker("timer", None)
             self.timer_badge.hide()
             return
         label = timer_mod.MODES[self.timer_mode]
         text = self.timer_text()
         button.setText(f"{label}\n{text}")
         zero_at = self.sync.tracks[lead].position(self.timer_zero)
-        self.main_bar.set_marker(zero_at, f"Timer zero ({label}) — drag to move it")
+        self.main_bar.set_marker("timer", zero_at, f"Timer zero ({label}) — drag to move it")
         if self.timer_on_video:
             self.timer_badge.setText(f"{label}  {text}")
             self.timer_badge.adjustSize()
@@ -808,6 +850,60 @@ class PlayerScreen(QWidget):
             self.timer_badge.raise_()
         else:
             self.timer_badge.hide()
+
+    # --- loop -------------------------------------------------------------
+    def toggle_loop(self):
+        # L / the loop button: looping on or off. Turned on with no loop set,
+        # it loops the whole timeline (then drag the tabs, or use I and O).
+        if self.lead() is None:
+            return
+        if self.loop is None:
+            self.loop = loop_mod.whole(*self.sync.range())
+        else:
+            self.loop.on = not self.loop.on
+        self.refresh()
+
+    def set_loop_start_here(self):
+        # I: the loop starts at this frame (and looping turns on).
+        if self.lead() is not None:
+            self.loop = loop_mod.set_start(self.loop, self.sync.time, *self.sync.range()) or self.loop
+            self.refresh()
+
+    def set_loop_end_here(self):
+        # O: the loop ends at this frame (and looping turns on).
+        if self.lead() is not None:
+            self.loop = loop_mod.set_end(self.loop, self.sync.time, *self.sync.range()) or self.loop
+            self.refresh()
+
+    def loop_everything(self):
+        if self.lead() is not None:
+            self.loop = loop_mod.whole(*self.sync.range())
+            self.refresh()
+
+    def clear_loop(self):
+        self.loop = None
+        self.refresh()
+
+    def looping(self) -> bool:
+        return self.loop is not None and self.loop.on
+
+    def _update_loop(self, lead: Optional[int]):
+        # The loop button, and the loop's tabs and shading on the main timeline.
+        self.loop_btn.setChecked(self.looping())
+        self.act_loop_clear.setEnabled(self.loop is not None)
+        bar = self.main_bar
+        if lead is None or not self.looping():
+            bar.set_marker("loop_start", None)
+            bar.set_marker("loop_end", None)
+            bar.set_band(None)
+            return
+        track = self.sync.tracks[lead]
+        start, end = track.position(self.loop.start), track.position(self.loop.end)
+        bar.set_marker("loop_start", start, "Loop start (I) — drag to move it",
+                       LOOP_FILL, LOOP_EDGE, shape="start")
+        bar.set_marker("loop_end", end, "Loop end (O) — drag to move it",
+                       LOOP_FILL, LOOP_EDGE, shape="end")
+        bar.set_band(start, end, LOOP_BAND)
 
     # --- jog wheel ----------------------------------------------------------
     def _jog_step(self, n: int):
@@ -923,8 +1019,14 @@ class PlayerScreen(QWidget):
             self.readout.setText(f"{s.timecode(n)}   frame {n + 1:>{width}}/{s.frame_count}")
         else:
             self.readout.setText("—")
+
+        for w in self.transport_buttons + [self.main_bar, self.speed_box, self.tools.jog,
+                                           self.loop_btn]:
+            w.setEnabled(has)
+
         self._spin_jog(lead)
         self._update_timer(lead)
+        self._update_loop(lead)
         self._update_overlay()
         self._changed()
 
@@ -980,8 +1082,13 @@ class PlayerScreen(QWidget):
         lead = self.lead()
         if lead is None:
             return
-        if self.sync.at_end():
+        if self.looping():
+            self.sync.seek(loop_mod.play_from(self.loop, self.sync.time))
+            if loop_mod.wraps(self.loop, self.sync.time, self.sync.at_end()):
+                self.sync.seek(self.loop.start)  # parked on the loop's end
+        elif self.sync.at_end():
             self.sync.to_start()
+        self.refresh()
         rate = float(self.sync.tracks[lead].rate)
         self.timer.start(max(1, round(1000 / (rate * self.speed))))
         self.btn_play.setIcon(self.icon_pause)
@@ -999,10 +1106,16 @@ class PlayerScreen(QWidget):
 
     def _tick(self):
         lead = self.lead()
-        if lead is None or self.sync.at_end():
+        if lead is None:
             self.pause()
             return
-        self.sync.step(1, lead)
+        if loop_mod.wraps(self.loop, self.sync.time, self.sync.at_end()):
+            self.sync.seek(self.loop.start)  # back to the start of the loop
+        elif self.sync.at_end():
+            self.pause()
+            return
+        else:
+            self.sync.step(1, lead)
         self.refresh()
 
     def _speed_changed(self, _index):
