@@ -176,6 +176,7 @@ class MainWindow(QMainWindow):
         self._sync_scheme_actions()
 
         help_menu = mb.addMenu("&Help")
+        self._action(help_menu, "&Tutorial", lambda: help_dialogs.show_tutorial(self))
         self._action(help_menu, "&Keyboard shortcuts", lambda: help_dialogs.show_shortcuts(self), "F1")
         self._action(help_menu, "Open &data folder", self.open_data_folder)
         help_menu.addSeparator()
