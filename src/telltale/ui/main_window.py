@@ -106,6 +106,7 @@ class MainWindow(QMainWindow):
         self._build_player_shortcuts()
         # Connected after the menus exist, as it updates them.
         self.stack.currentChanged.connect(lambda _i: self._update_state())
+        # The player's Scenes panel thumbnails, redrawn in a new colour scheme
         theme.on_change(self, lambda _t: self._refresh_scenes_panel(), now=False)
         self.show_library()
 
@@ -175,6 +176,7 @@ class MainWindow(QMainWindow):
         self._sync_scheme_actions()
 
         help_menu = mb.addMenu("&Help")
+        self._action(help_menu, "&Tutorial", lambda: help_dialogs.show_tutorial(self))
         self._action(help_menu, "&Keyboard shortcuts", lambda: help_dialogs.show_shortcuts(self), "F1")
         self._action(help_menu, "Open &data folder", self.open_data_folder)
         help_menu.addSeparator()
@@ -204,6 +206,9 @@ class MainWindow(QMainWindow):
             "F": self.toggle_fullscreen,
             "Backspace": p.delete_selected_drawing,
             "T": p.set_timer_zero_here,
+            "L": p.toggle_loop,
+            "I": p.set_loop_start_here,
+            "O": p.set_loop_end_here,
         }
         for n in range(1, 5):  # Ctrl+Shift+1..4: number of views
             keys[f"Ctrl+Shift+{n}"] = lambda n=n: p.set_view_count(n)
@@ -930,9 +935,10 @@ class MainWindow(QMainWindow):
         self.player.pause()
         SettingsDialog(self).exec()
         self._sync_scheme_actions()  # the colour scheme may have changed there
+        self.player.update_counter()
 
     def set_colour_scheme(self, mode: str):
-        # View -> Colour scheme: System / Light / Dark, applied straight away and kept.
+        # View → Colour scheme: System / Light / Dark, applied straight away and kept.
         settings.appearance.colour_scheme = mode
         settings.appearance.save()
         theme.apply()

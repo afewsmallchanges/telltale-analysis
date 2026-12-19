@@ -8,17 +8,13 @@
 # later will sit in the same video-pixel coordinates, so they stay attached
 # to the picture when zooming or resizing.
 
-# The bars around the picture follow the scheme (black / white), but the
-# controls drawn on top of the video (timer badge, crop and split buttons)
-# stay dark in both, so they look the same over any footage.
-
 from __future__ import annotations
 
 from typing import Optional
 
 import numpy as np
-from PySide6.QtCore import QRect, QRectF, QSize, Qt, Signal
-from PySide6.QtGui import QColor, QFont, QImage, QPainter, QPixmap
+from PySide6.QtCore import QRect, QRectF, QSize, Qt, QTimer, Signal
+from PySide6.QtGui import QColor, QFont, QImage, QPainter, QPixmap, QTransform
 from PySide6.QtWidgets import (
     QFrame,
     QGraphicsPixmapItem,
@@ -58,6 +54,8 @@ class PaneView(QGraphicsView):
     selectionChanged = Signal()        # a drawing was selected / deselected here
     editStarted = Signal()             # about to move the selected drawing
     editFinished = Signal(bool)        # done moving it (True if it actually moved)
+    resized = Signal()                 # its size on screen changed
+    cropButtonClicked = Signal()       # its crop / zoom button (top left)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -117,17 +115,64 @@ class PaneView(QGraphicsView):
         self.clear_btn.clicked.connect(lambda _c=False: self.clearRequested.emit())
         self.clear_btn.hide()
 
+        # Crop / zoom button, top left of the picture. It sits on the video,
+        # so it's dark in both colour schemes.
+        self.crop_box = QFrame(self.viewport())
+        self.crop_box.setObjectName("cropBox")
+        self.crop_box.setStyleSheet(
+            "QFrame#cropBox { background: rgba(0, 0, 0, 150); border-radius: 5px; }")
+        self.crop_btn = QToolButton(self.crop_box)
+        set_icon(self.crop_btn, "crop", on_video=True)
+        self.crop_btn.setCheckable(True)
+        self.crop_btn.setAutoRaise(True)
+        self.crop_btn.setIconSize(QSize(20, 20))
+        self.crop_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.crop_btn.clicked.connect(lambda _c=False: self.cropButtonClicked.emit())
+        box_layout = QHBoxLayout(self.crop_box)
+        box_layout.setContentsMargins(3, 3, 3, 3)
+        box_layout.addWidget(self.crop_btn)
+        theme.keep_dark(self.crop_box, self.crop_btn)
+        self.crop_box.hide()
+        self.place_crop_button()
+
     # --- picture ------------------------------------------------------------
-    def set_frame(self, rgb: np.ndarray):
-        h, w = rgb.shape[:2]
-        rgb = np.ascontiguousarray(rgb)
-        image = QImage(rgb.data, w, h, 3 * w, QImage.Format.Format_RGB888)
-        self._frame_item.setPixmap(QPixmap.fromImage(image))  # copies the pixels
+    def set_size(self, w: int, h: int):
+        # The video's full size: the scene (and drawings) are in its pixels,
+        # whatever size the shown picture was decoded at.
         if self._size != (w, h):
             self._size = (w, h)
             self._scene.setSceneRect(0, 0, w, h)
             self.crop = None
             self.fit()
+
+    def set_frame(self, img: np.ndarray):
+        # Show a picture: BGRA (H × W × 4, from FrameSource.picture) or RGB
+        # (H × W × 3, a board), at any size: it's stretched over the video's
+        # full size, so a frame decoded at screen size lines up exactly.
+        h, w = img.shape[:2]
+        img = np.ascontiguousarray(img)
+        fmt = QImage.Format.Format_RGB32 if img.shape[2] == 4 else QImage.Format.Format_RGB888
+        image = QImage(img.data, w, h, img.strides[0], fmt)
+        self._frame_item.setPixmap(QPixmap.fromImage(image))  # copies the pixels
+        if self._size is None:
+            self.set_size(w, h)
+        full_w, full_h = self._size
+        self._frame_item.setTransform(QTransform.fromScale(full_w / w, full_h / h))
+
+    def picture_size(self) -> Optional[tuple[int, int]]:
+        # The size to decode frames at: the picture's size on screen (in
+        # device pixels), or None for full size: when zoomed in, when it's
+        # shown at (nearly) full size anyway, or before the view is laid out.
+        if self._size is None or self.crop is not None:
+            return None
+        vw, vh = self.viewport().width(), self.viewport().height()
+        if vw < 32 or vh < 32:
+            return None
+        w, h = self._size
+        scale = min(vw / w, vh / h) * self.devicePixelRatioF()
+        if scale >= 0.9:
+            return None
+        return max(1, round(w * scale)), max(1, round(h * scale))
 
     def clear(self):
         self._frame_item.setPixmap(QPixmap())
@@ -146,6 +191,38 @@ class PaneView(QGraphicsView):
         super().resizeEvent(event)
         self.fit()
         self.place_clear_button()
+        self.resized.emit()
+
+    def scrollContentsBy(self, dx: int, dy: int):
+        # Qt moves the viewport's child widgets along when the picture
+        # scrolls (zooming in centres on the crop by scrolling), so put the
+        # buttons back where they belong.
+        super().scrollContentsBy(dx, dy)
+        self.place_crop_button()
+        if self.clear_btn.isVisible():
+            self.place_clear_button()
+
+    def place_crop_button(self):
+        # Top left of the picture area.
+        self.crop_box.move(8, 8)
+        self.crop_box.raise_()
+
+    def update_crop_button(self, shown: bool):
+        # Show the crop button (for a view with a clip or board) and whether
+        # it's zooming / zoomed in.
+        self.crop_box.setVisible(shown)
+        if not shown:
+            return
+        self.crop_btn.setChecked(self.crop_mode or self.crop is not None)
+        if self.crop is not None:
+            tip = "Zoomed in — click to show the whole picture"
+        elif self.crop_mode:
+            tip = "Drag a box over the picture to zoom into it (click to cancel)"
+        else:
+            tip = "Crop / zoom: drag a box over the picture to zoom in"
+        self.crop_btn.setToolTip(tip)
+        self.crop_box.adjustSize()
+        self.place_crop_button()
 
     def place_clear_button(self):
         # "Clear Drawings" sits at the top middle of the picture area.
@@ -338,6 +415,7 @@ class VideoPane(QFrame):
 
     activated = Signal()          # clicked: make this the selected pane
     addRequested = Signal()       # its "+" was clicked, or "Replace…": choose a clip or board
+    cropRequested = Signal()        # its crop / zoom button was clicked
     removeClipRequested = Signal()  # ✕ on a view with a clip or board: empty it (shows "+")
     closeRequested = Signal()       # ✕ on an empty view: close the view
     stepRequested = Signal(int)   # scrolled over the picture: move all clips
@@ -350,7 +428,7 @@ class VideoPane(QFrame):
         self.clip: Optional[ClipInfo] = None
         self.source: Optional[FrameSource] = None
         self.board: Optional[BoardInfo] = None
-        self._shown: Optional[int] = None
+        self._shown: Optional[tuple] = None   # (frame, size) on show
         self._active = False
         self._split = False
         self._pending_crop: Optional[list] = None
@@ -359,6 +437,15 @@ class VideoPane(QFrame):
         self.view.stepRequested.connect(self.stepRequested.emit)
         self.view.clicked.connect(self.activated.emit)
         self.view.layer.changed = self.update_clear_button
+        # When the picture's size on screen changes (window resized, zoomed
+        # in or out), show the frame again at the new size, once it settles.
+        self._resize_timer = QTimer(self)
+        self._resize_timer.setSingleShot(True)
+        self._resize_timer.setInterval(120)
+        self._resize_timer.timeout.connect(self._redraw)
+        self.view.resized.connect(self._resize_timer.start)
+        self.view.cropChanged.connect(self._redraw)
+        self.view.cropButtonClicked.connect(self.cropRequested.emit)
 
         # Empty view: a big "+" to add a clip
         self.add_btn = QToolButton()
@@ -482,6 +569,8 @@ class VideoPane(QFrame):
     # --- clip ---------------------------------------------------------------
     def load(self, clip: ClipInfo, source: FrameSource, crop: Optional[list] = None,
              saved_drawings: Optional[list] = None):
+        if self.source is not None:
+            self.source.close()  # stop decoding the clip shown before
         self.clip = clip
         self.source = source
         self.board = None
@@ -490,7 +579,11 @@ class VideoPane(QFrame):
         # board or another clip of the same size, with a zoom of its own).
         self.view.clear()
         self.view.layer.load(saved_drawings or [])
-        self._pending_crop = crop  # applied once the first frame (and its size) is shown
+        self.view.set_size(source.width, source.height)
+        if crop:
+            self.view.crop = QRectF(*crop)
+            self.view.fit()
+        self._pending_crop = None
         self.name.setText(clip.name)
         self.name.setToolTip(clip.name)
         self._update_close_tip()
@@ -505,6 +598,8 @@ class VideoPane(QFrame):
     def load_board(self, board: BoardInfo, picture, crop: Optional[list] = None,
                    saved_drawings: Optional[list] = None):
         # Show a board. `picture`: its RGB image (core.boards.load_image).
+        if self.source is not None:
+            self.source.close()
         self.clip = None
         self.source = None
         self.board = board
@@ -531,6 +626,8 @@ class VideoPane(QFrame):
         self.update_clear_button()
 
     def unload(self):
+        if self.source is not None:
+            self.source.close()
         self.clip = None
         self.source = None
         self.board = None
@@ -548,16 +645,30 @@ class VideoPane(QFrame):
         self._update_close_tip()
         self.update_clear_button()
 
+    def request(self, n: Optional[int]):
+        # Start decoding frame n now (on a background thread), so all views
+        # decode at once before each is shown.
+        if self.source is not None and n is not None:
+            self.source.request(n, self.view.picture_size())
+
+    def prefetch(self, frames: list[int]):
+        # Decode the frames likely to be shown next, in the background.
+        if self.source is not None:
+            self.source.prefetch(frames, self.view.picture_size())
+
+    def _redraw(self):
+        # Show the current frame again (at the picture's new size on screen).
+        if self.source is not None and self.view.frame is not None:
+            self.show_frame(self.view.frame)
+
     def show_frame(self, n: Optional[int]):
         if self.source is None or n is None:
             return
-        if n != self._shown:
-            self._shown = n
-            self.view.set_frame(self.source.frame(n))
-            if self._pending_crop:
-                self.view.crop = QRectF(*self._pending_crop)
-                self.view.fit()
-                self._pending_crop = None
+        n = self.source.clamp(n)
+        size = self.view.picture_size()
+        if (n, size) != self._shown:
+            self._shown = (n, size)
+            self.view.set_frame(self.source.picture(n, size))
         self.view.frame = n
         self.view.layer.set_frame(n, drawings.hold_frames(settings.drawing.hold_seconds,
                                                           self.source.fps))

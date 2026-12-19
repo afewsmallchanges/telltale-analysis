@@ -1,85 +1,192 @@
 # help_dialogs.py
-# Help menu: keyboard shortcuts and About.
+# Help menu: keyboard shortcuts, the tutorial, and About.
+#
+# Shortcuts lists only keys (and key + mouse combinations), in tabs. How
+# things work (tools, timer modes, boards, sync…) is in the tutorial, also
+# in tabs. Both scroll when a page is longer than the window.
 
 from __future__ import annotations
 
+import re
+from html import escape
 from importlib import metadata
 
-from PySide6.QtWidgets import QDialog, QDialogButtonBox, QLabel, QMessageBox, QVBoxLayout
+from PySide6.QtWidgets import (
+    QDialog,
+    QDialogButtonBox,
+    QLabel,
+    QMessageBox,
+    QTabWidget,
+    QTextBrowser,
+    QVBoxLayout,
+)
 
+from . import theme
+
+# (tab, [(what it does, keys)]). In keys, [X] is drawn as a key cap.
 SHORTCUTS = [
-    ("Library", [
-        ("Open a scene or clip", "Double-click, Enter"),
-        ("New project", "Ctrl+N"),
-        ("New scene (in the current project)", "Ctrl+Shift+N"),
-        ("Import clips", "Ctrl+I"),
-        ("Import boards (pictures, diagrams)", "Ctrl+B"),
-        ("Rename project or scene", "F2"),
-        ("Delete scene / remove clip", "Delete"),
-        ("Select all", "Ctrl+A"),
-        ("Unload a project (free disk space)", "Right-click it → Unload"),
-        ("Load it again", "Right-click → Load, or open one of its scenes"),
-    ]),
-    ("Player", [
-        ("Step 1 frame", "Scroll, jog wheel, ← / →, , / ."),
-        ("Step 10 frames", "Shift+scroll, Shift+← / →"),
-        ("Play / pause", "Space"),
-        ("Start / end", "Home / End"),
-        ("Add a clip or board to an empty view", "Click its +"),
-        ("Switch scene", "Click it in the Scenes panel"),
-        ("Zoom into part of the picture", "Crop button, then drag a box"),
-    ]),
-    ("Drawing", [
-        ("Pick a tool", "Click it; click again (or Esc) to put it down"),
-        ("Bendy arrow", "Draw the whole path; it follows every bend"),
-        ("Circle instead of ellipse", "Hold Shift while dragging"),
-        ("Quick / Hold", "Temporary drawings / saved, pinned to their frame"),
-        ("Solid / Dashed", "Line style"),
-        ("Clear what's on screen", "Clear Drawings (top of the selected view)"),
-        ("Select a drawing", "Click it (with no tool picked up)"),
-        ("Move it", "Drag it"),
-        ("Delete it", "Delete or Backspace, or right-click → Delete drawing"),
-        ("Recolour / restyle it", "Pick a colour or Solid / Dashed while it's selected"),
-        ("Undo (drawings, moves, deletes, clears)", "Ctrl+Z, or Undo under the colours"),
-        ("Redo what was undone", "Ctrl+Shift+Z or Ctrl+Y, or Redo"),
-        ("Deselect / put the tool down", "Esc"),
-        ("Remove every drawing in the scene", "Edit → Clear All"),
-    ]),
-    ("Boards", [
-        ("See every board", "Boards, under All clips"),
-        ("Import boards", "Import boards… button, Ctrl+B, or drop pictures on the window"),
-        ("Put a board in a view", "Click the view's +, then the Boards tab"),
-        ("Replace or remove a board", "Right-click the view, or its ✕"),
-        ("Draw on a board", "As on a clip; Quick drawings stay until cleared"),
-        ("Rename / delete a board", "F2 / Delete in Boards"),
-    ]),
-    ("Timer", [
-        ("Start it / change mode", "Click Timer: DN, UP or D/U"),
-        ("DN", "Counts down to the zero frame"),
-        ("UP", "Counts up from the zero frame"),
-        ("D/U", "Counts down, then up: zero at the frame"),
-        ("Move the zero", "Drag the orange flag on the main timeline"),
-        ("Zero at this frame", "T (starts the timer if it's off)"),
+    ("Playback", [
+        ("Play / pause", "[Space]"),
+        ("Back / forward 1 frame", "[←] / [→], or [,] / [.], or scroll"),
+        ("Back / forward 10 frames", "[Shift+←] / [Shift+→], or [Shift]+scroll"),
+        ("Go to the start / end", "[Home] / [End]"),
+        ("Loop on / off", "[L]"),
+        ("Loop starts at this frame", "[I]"),
+        ("Loop ends at this frame", "[O]"),
+        ("Timer zero at this frame", "[T]"),
     ]),
     ("Split view", [
-        ("Choose a layout", "Split button, then pick rows × columns"),
-        ("1, 2, 3 or 4 views (usual layouts)", "Ctrl+Shift+1…4"),
-        ("Select a view", "Click it"),
-        ("Remove a clip / close a view", "✕ once empties the view, ✕ again closes it"),
-        ("Replace or remove a clip", "Right-click the view"),
-        ("Move all clips together", "Main timeline, jog wheel, ← / →"),
-        ("Set one clip's sync point", "Drag its coloured bar"),
-        ("Nudge the selected clip only", "Alt+← / →, or scroll over its bar"),
+        ("1, 2, 3 or 4 views", "[Ctrl+Shift+1] … [Ctrl+Shift+4]"),
+        ("Nudge the selected clip's sync 1 frame", "[Alt+←] / [Alt+→]"),
+        ("Nudge it 10 frames", "[Alt+Shift+←] / [Alt+Shift+→]"),
     ]),
-    ("Anywhere", [
-        ("Show library", "Ctrl+1"),
-        ("Show player", "Ctrl+2"),
-        ("Open clip and play it", "Ctrl+O"),
-        ("Full screen", "F11 (or F in the player), Esc to leave"),
-        ("Settings", "Ctrl+,"),
-        ("This list", "F1"),
-        ("Quit", "Ctrl+Q"),
+    ("Drawing", [
+        ("Undo", "[Ctrl+Z]"),
+        ("Redo", "[Ctrl+Shift+Z] or [Ctrl+Y]"),
+        ("Delete the selected drawing", "[Delete] or [Backspace]"),
+        ("Deselect it, or put the tool down", "[Esc]"),
+        ("Circle instead of an ellipse", "hold [Shift] while drawing"),
     ]),
+    ("Library", [
+        ("Open the selected scene or clip", "[Enter], or double-click"),
+        ("New project", "[Ctrl+N]"),
+        ("New scene in this project", "[Ctrl+Shift+N]"),
+        ("Import clips", "[Ctrl+I]"),
+        ("Import boards", "[Ctrl+B]"),
+        ("Open a clip and play it", "[Ctrl+O]"),
+        ("Rename", "[F2]"),
+        ("Delete / remove the selection", "[Delete]"),
+        ("Select all", "[Ctrl+A]"),
+    ]),
+    ("Window", [
+        ("Show the library", "[Ctrl+1]"),
+        ("Show the player", "[Ctrl+2]"),
+        ("Full screen", "[F11], or [F] in the player"),
+        ("Leave full screen", "[Esc]"),
+        ("Settings", "[Ctrl+,]"),
+        ("These shortcuts", "[F1]"),
+        ("Quit", "[Ctrl+Q]"),
+    ]),
+]
+
+# (tab, HTML). Written for someone new to the app; no shortcuts needed to follow it.
+TUTORIAL = [
+    ("Getting started", """
+<h3>Clips, projects and scenes</h3>
+<p>A <b>clip</b> is a video you've imported. Importing prepares every frame for
+instant stepping backwards and forwards, so it takes a little while and uses disk
+space; the original video isn't changed.</p>
+<p>A <b>project</b> groups the clips from one session or event. Inside it, a
+<b>scene</b> shows up to four clips (or boards) side by side, with their sync,
+zoom and drawings saved as you go.</p>
+<h3>First steps</h3>
+<ol>
+<li>Drag videos onto the window, or click the <b>+</b> tile in <b>All clips</b>.</li>
+<li>Right-click a clip → <b>Start a new project</b>, or make a project and add clips to it.</li>
+<li>In the project's <b>Scenes</b> tab, click the <b>+</b> tile for a new scene,
+then double-click a scene to open it in the player.</li>
+</ol>
+<p>Everything is saved automatically. <b>Quick view</b> (opening a clip without a
+project) isn't saved, but <b>Save as project…</b> in the Scenes panel keeps it.</p>
+"""),
+    ("Player", """
+<h3>Moving through the video</h3>
+<ul>
+<li>Drag the purple <b>main timeline</b>, turn the <b>jog wheel</b>, or scroll over
+the picture to step frame by frame.</li>
+<li>The play controls sit under the tools: start, back one frame, play / pause,
+forward one frame, and <b>loop</b>.</li>
+<li>Change the playback speed with the box next to the timeline.</li>
+</ul>
+<h3>Views</h3>
+<ul>
+<li>An empty view shows a <b>+</b>: click it to add a clip or board.</li>
+<li>The <b>✕</b> at a view's top left empties it; on an empty view it closes the view.</li>
+<li>Right-click a view to replace or remove what's in it.</li>
+<li>Click a view to select it (it gets a coloured outline).</li>
+</ul>
+<h3>Zooming in</h3>
+<p>Click the <b>crop</b> button at the top left of a view, then drag a box over the
+part you want to see. Click it again to show the whole picture.</p>
+<p>Settings → Player can show the time and frame number next to the timeline.</p>
+<h3>Scenes panel</h3>
+<p>The scenes of the project are listed on the right: click one to switch to it, or
+the <b>+</b> tile at the end for a new one. Right-click a scene to rename or delete it.</p>
+"""),
+    ("Drawing", """
+<h3>Tools</h3>
+<p>Click a tool to pick it up, and click it again to put it down. With a tool picked
+up, drag on the picture to draw: straight line, straight arrow, bendy arrow (follows
+every bend of your path), ellipse, or freehand pen.</p>
+<h3>Quick or Hold</h3>
+<ul>
+<li><b>Quick</b> drawings are temporary: they disappear when the frame changes.</li>
+<li><b>Hold</b> drawings are saved with the scene and pinned to their frame. They
+show for a short time around it (set in Settings → Drawing).</li>
+</ul>
+<p>On a board, everything stays until you clear it.</p>
+<h3>Changing drawings</h3>
+<ul>
+<li>With no tool picked up, click a drawing to select it, then drag to move it.</li>
+<li>Pick a colour or <b>Solid / Dashed</b> while it's selected to restyle it.</li>
+<li>Right-click it → <b>Delete drawing</b>.</li>
+<li><b>Clear Drawings</b> (top middle of the selected view) removes what's on screen
+in that view; <b>Edit → Clear All</b> removes every drawing in the scene.</li>
+<li>The undo and redo buttons under the colours undo any of these changes.</li>
+</ul>
+"""),
+    ("Split view & sync", """
+<h3>Layouts</h3>
+<p>Click the <b>split</b> button at the top right of the video area and pick rows ×
+columns, for up to four views.</p>
+<h3>Syncing clips</h3>
+<p>All clips move together on the main timeline. Each clip also has its own coloured
+bar under its view: drag it to move just that clip, lining up the same moment in
+every view (for example, the start gun). Scrolling over a clip's bar nudges it frame
+by frame.</p>
+<p>The sync is saved with the scene. Clips with different frame rates stay in step,
+because they're synced by time, not by frame number.</p>
+"""),
+    ("Timer & loop", """
+<h3>Timer</h3>
+<p>Click <b>Timer</b> in the tools and pick a mode. Its zero is the frame you're on;
+drag the orange flag on the main timeline to move it.</p>
+<ul>
+<li><b>DN</b> counts down to the zero frame.</li>
+<li><b>UP</b> counts up from the zero frame.</li>
+<li><b>D/U</b> counts down to the zero frame, then up after it.</li>
+</ul>
+<p>The timer can also be shown on the video (Timer menu → Show timer on the video).</p>
+<h3>Loop</h3>
+<p>Click the <b>loop</b> button in the play controls to loop playback. The first time,
+it loops everything; drag the teal tabs on the main timeline to choose the stretch.
+Press and hold (or right-click) the loop button to set the start or end at the
+current frame, loop everything, or clear the loop.</p>
+<p>Playing from outside the loop starts at its start. Turning looping off keeps its
+start and end for next time.</p>
+"""),
+    ("Boards", """
+<h3>Pictures and diagrams</h3>
+<p>Boards are pictures — a course map, a start-line plan, a rules diagram — that you
+can put in a scene next to your clips and draw on.</p>
+<ul>
+<li>Import them from <b>Boards</b> (under All clips) with the <b>+</b> tile, or drag
+picture files onto the window. PNG, JPEG, BMP, WebP, TIFF, GIF and SVG work.</li>
+<li>To put one in a view, click the view's <b>+</b> and choose the <b>Boards</b> tab.</li>
+<li>Right-click a board in Boards to rename or delete it. Deleting it removes it from
+every scene that uses it.</li>
+</ul>
+"""),
+    ("Saving space", """
+<h3>Unloading projects</h3>
+<p>Imported frames take a lot of disk space. When you don't need a project for a
+while, right-click it → <b>Unload</b>: its frames are deleted, but the project, its
+scenes, sync, zoom, drawings and thumbnails are all kept.</p>
+<p>Right-click → <b>Load</b> (or open one of its scenes) re-imports the frames from
+the original videos. If a video has moved, you'll be asked to find it.</p>
+<p>Clips shared with another loaded project keep their frames. Single clips can be
+unloaded and loaded the same way: right-click them in All clips.</p>
+"""),
 ]
 
 
@@ -90,22 +197,53 @@ def app_version() -> str:
         return "development"
 
 
-def show_shortcuts(parent=None):
-    rows = []
-    for group, items in SHORTCUTS:
-        rows.append(f"<tr><td colspan=2 style='padding-top:10px'><b>{group}</b></td></tr>")
-        for what, keys in items:
-            rows.append(f"<tr><td style='padding-right:24px'>{what}</td><td>{keys}</td></tr>")
+def _keys_html(keys: str) -> str:
+    # "[Ctrl+Z] or [Ctrl+Y]": each [..] as a small grey key cap.
+    t = theme.current()
+    cap = (f"<span style='background-color:{t.control}; color:{t.text};'>"
+           "&nbsp;{}&nbsp;</span>")
+    return re.sub(r"\[([^\]]+)\]", lambda m: cap.format(m.group(1)), escape(keys))
 
+
+def _shortcuts_page(items: list[tuple[str, str]]) -> str:
+    rows = "".join(
+        f"<tr><td style='padding:4px 24px 4px 0'>{escape(what)}</td>"
+        f"<td style='padding:4px 0'>{_keys_html(keys)}</td></tr>"
+        for what, keys in items)
+    return f"<table cellspacing=0>{rows}</table>"
+
+
+def _tabbed(parent, title: str, pages: list[tuple[str, str]], note: str = "") -> QDialog:
+    # A dialog with one scrolling page per tab.
     dialog = QDialog(parent)
-    dialog.setWindowTitle("Keyboard shortcuts")
-    label = QLabel(f"<table>{''.join(rows)}</table>")
+    dialog.setWindowTitle(title)
+    dialog.resize(720, 520)
+    tabs = QTabWidget()
+    for name, html in pages:
+        page = QTextBrowser()
+        page.setOpenExternalLinks(True)
+        page.setHtml(html)
+        tabs.addTab(page, name)
     buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Close)
     buttons.rejected.connect(dialog.reject)
     layout = QVBoxLayout(dialog)
-    layout.addWidget(label)
+    layout.addWidget(tabs, 1)
+    if note:
+        hint = QLabel(note)
+        hint.setStyleSheet("color: gray;")
+        layout.addWidget(hint)
     layout.addWidget(buttons)
-    dialog.exec()
+    return dialog
+
+
+def show_shortcuts(parent=None):
+    pages = [(tab, _shortcuts_page(items)) for tab, items in SHORTCUTS]
+    _tabbed(parent, "Keyboard shortcuts", pages,
+            "How things work — tools, timer, boards, sync — is in Help → Tutorial.").exec()
+
+
+def show_tutorial(parent=None):
+    _tabbed(parent, "Tutorial", TUTORIAL).exec()
 
 
 def show_about(parent=None, app_title: str = "Telltale Analysis"):

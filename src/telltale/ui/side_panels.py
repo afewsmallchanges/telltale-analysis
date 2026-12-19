@@ -27,7 +27,7 @@ from PySide6.QtWidgets import (
 from . import theme
 from .icons import set_icon
 from .jog_wheel import JogWheel
-from .library_screen import scene_summary
+from .library_screen import add_tile_item, is_add_tile, scene_summary
 
 PANEL_WIDTH = 190
 TOOL_SIZE = 64
@@ -178,11 +178,13 @@ class ToolsPanel(QWidget):
 
         # Undo | Redo (drawings), side by side
         def history_button(text: str, icon_name: str, tip: str) -> QToolButton:
+            # Icon only, and big enough to hit with a finger on a touchscreen.
             b = QToolButton()
-            b.setText(text)
+            b.setAccessibleName(text)
             set_icon(b, icon_name)
-            b.setIconSize(QSize(18, 18))
-            b.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonTextBesideIcon)
+            b.setIconSize(QSize(30, 30))
+            b.setToolButtonStyle(Qt.ToolButtonStyle.ToolButtonIconOnly)
+            b.setMinimumHeight(52)
             b.setToolTip(tip)
             b.setFocusPolicy(Qt.FocusPolicy.NoFocus)
             b.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
@@ -247,7 +249,8 @@ class ToolsPanel(QWidget):
         self.redo_btn.setEnabled(can_redo)
 
 class ScenesPanel(QWidget):
-    # The project's scenes. Click one to open it; "+" starts a new scene.
+    # The project's scenes. Click one to open it; the "+" tile at the end
+    # starts a new scene.
     # In quick view (no project) it offers to save what's on screen as a project.
 
     sceneChosen = Signal(str)
@@ -278,19 +281,9 @@ class ScenesPanel(QWidget):
         self.list.setTextElideMode(Qt.TextElideMode.ElideMiddle)
         self.list.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self.list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self.list.itemClicked.connect(lambda item: self.sceneChosen.emit(item.data(Qt.ItemDataRole.UserRole)))
+        self.list.itemClicked.connect(self._clicked)
         self.list.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.list.customContextMenuRequested.connect(self._menu)
-
-        self.add_btn = QPushButton("+")
-        f = QFont(self.add_btn.font())
-        f.setPointSize(f.pointSize() + 18)
-        f.setBold(True)
-        self.add_btn.setFont(f)
-        self.add_btn.setMinimumHeight(70)
-        self.add_btn.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Fixed)
-        self.add_btn.setToolTip("New scene")
-        self.add_btn.clicked.connect(lambda _c=False: self.newSceneRequested.emit())
 
         # Quick view only
         self.quick_note = QLabel("Quick view isn't saved.\nSave it as a project to keep "
@@ -310,7 +303,6 @@ class ScenesPanel(QWidget):
         layout.addWidget(self.quick_note)
         layout.addWidget(self.save_btn)
         layout.addStretch(0)
-        layout.addWidget(self.add_btn)
         self.set_quick_view(False)
 
     def set_scenes(self, project_name: str, scenes: list, current: Optional[str],
@@ -327,6 +319,14 @@ class ScenesPanel(QWidget):
             if sc.id == current:
                 item.setSelected(True)
                 self.list.setCurrentItem(item)
+        self.list.addItem(add_tile_item(self.list.iconSize(), "New scene",
+                                        "Start a new scene in this project"))
+
+    def _clicked(self, item: QListWidgetItem):
+        if is_add_tile(item):
+            self.newSceneRequested.emit()
+        else:
+            self.sceneChosen.emit(item.data(Qt.ItemDataRole.UserRole))
 
     def set_quick_view(self, on: bool):
         self.title.setText("Quick view" if on else "Scenes")
@@ -334,14 +334,13 @@ class ScenesPanel(QWidget):
             self.subtitle.setText("")
             self.list.clear()
         self.list.setVisible(not on)
-        self.add_btn.setVisible(not on)
         self.quick_note.setVisible(on)
         self.save_btn.setVisible(on)
 
     def _menu(self, pos):
         item = self.list.itemAt(pos)
         menu = QMenu(self)
-        if item is not None:
+        if item is not None and not is_add_tile(item):
             sid = item.data(Qt.ItemDataRole.UserRole)
             menu.addAction("Open").triggered.connect(lambda _c=False: self.sceneChosen.emit(sid))
             menu.addAction("Rename…").triggered.connect(lambda _c=False: self.renameSceneRequested.emit(sid))

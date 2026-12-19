@@ -3,7 +3,7 @@
 #
 #   +---------+---------------------------+--------------+
 #   | Tools   |  video area: 1-4 views    | Clip Library |
-#   | jog     |           [crop][split] ▲ |              |
+#   | jog     | [crop] each view  [split] |              |
 #   +---------+---------------------------+              |
 #   |transport|  main timeline            |      +       |
 #   +---------+---------------------------+--------------+
@@ -18,7 +18,7 @@ from fractions import Fraction
 from typing import Optional
 
 from PySide6.QtCore import QEvent, QSize, Qt, QTimer, Signal
-from PySide6.QtGui import QFont
+from PySide6.QtGui import QColor, QFont
 from PySide6.QtWidgets import (
     QComboBox,
     QFrame,
@@ -37,6 +37,7 @@ from ..core.boards import BoardInfo, load_image
 from ..core.clip import ClipInfo
 from ..core.frames import FrameSource
 from ..core.projects import DEFAULT_LAYOUTS, Scene, SceneSlot, valid_layout
+from ..core import loop as loop_mod
 from ..core import timer as timer_mod
 from ..core.sync import SyncGroup
 from .icons import ICON_PX, icon, set_icon
@@ -47,12 +48,17 @@ from .wheel import TimelineSlider
 
 MAX_VIEWS = 4
 MAIN_BAR_COLOUR = "#7a2cf0"
+LOOP_FILL = QColor("#14b8c4")      # loop start / end tabs (teal: not the timer's orange)
+LOOP_EDGE = QColor("#0b7680")
+LOOP_BAND = QColor(20, 184, 196, 90)   # the looped stretch, shaded on the timeline
 SPEEDS = [("1×", 1.0), ("½×", 0.5), ("¼×", 0.25), ("⅒×", 0.1)]
 def box_style(t: theme.Theme) -> str:
     return f"QFrame#box {{ border: 1px solid {t.border}; border-radius: 5px; }}"
 
 
 SAVE_DELAY_MS = 800  # scene changes are saved this long after the last change
+PREFETCH_PLAYING = 4   # frames decoded ahead of the playhead while playing
+PREFETCH_STEPPING = 2  # frames decoded either side when paused (for stepping)
 
 
 class PlayerScreen(QWidget):
@@ -75,6 +81,8 @@ class PlayerScreen(QWidget):
         # Timer: mode ("dn" / "up" / "du") and its zero on the scene clock
         self.timer_mode: Optional[str] = None
         self.timer_zero = Fraction(0)
+        # Loop playback: start / end on the scene clock (core/loop.py)
+        self.loop: Optional[loop_mod.Loop] = None
 
         self.timer = QTimer(self)
         self.timer.setTimerType(Qt.TimerType.PreciseTimer)
@@ -120,6 +128,7 @@ class PlayerScreen(QWidget):
             pane.addRequested.connect(lambda p=pane: self._add_clicked(self.panes.index(p)))
             pane.closeRequested.connect(lambda p=pane: self.close_view(self.panes.index(p)))
             pane.removeClipRequested.connect(lambda p=pane: self.remove_clip(self.panes.index(p)))
+            pane.cropRequested.connect(lambda p=pane: self._crop_clicked(p))
             pane.view.clearRequested.connect(lambda p=pane: self.clear_view_drawings(p))
             pane.view.contextRequested.connect(lambda pos, p=pane: self._view_menu(p, pos))
             pane.view.selectionChanged.connect(lambda p=pane: self._selection_changed(p))
@@ -152,10 +161,7 @@ class PlayerScreen(QWidget):
         self.overlay = QFrame(self.video_area)
         self.overlay.setObjectName("overlay")
         self.overlay.setStyleSheet("QFrame#overlay { background: rgba(0, 0, 0, 150); border-radius: 5px; }")
-        self.crop_btn = QToolButton()
-        set_icon(self.crop_btn, "crop", on_video=True)  # sits on the video: always light
-        self.crop_btn.setCheckable(True)
-        self.crop_btn.clicked.connect(lambda _c=False: self._crop_clicked())
+        # (each view has its own crop button, top left of its picture)
         self.split_btn = QToolButton()
         set_icon(self.split_btn, "split", on_video=True)
         self.split_btn.setToolTip("Split view: compare up to 4 clips")
@@ -170,14 +176,13 @@ class PlayerScreen(QWidget):
         ol = QHBoxLayout(self.overlay)
         ol.setContentsMargins(3, 3, 3, 3)
         ol.setSpacing(2)
-        for b in (self.crop_btn, self.split_btn):
-            b.setAutoRaise(True)
-            b.setIconSize(QSize(18, 18))
-            b.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-            ol.addWidget(b)
-        theme.keep_dark(self.overlay, self.crop_btn, self.split_btn)
+        self.split_btn.setAutoRaise(True)
+        self.split_btn.setIconSize(QSize(18, 18))
+        self.split_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        ol.addWidget(self.split_btn)
+        # On the video: dark in both colour schemes (the split pop-up keeps the app's)
+        theme.keep_dark(self.overlay, self.split_btn)
         self.video_area.installEventFilter(self)
-
 
         # --- transport (bottom left) ----------------------------------------
         self.icon_play = icon("play")
@@ -202,8 +207,28 @@ class PlayerScreen(QWidget):
         self.btn_back = button("step_back", "Back one frame (←, scroll, jog wheel)", lambda: self.step(-1))
         self.btn_play = button("play", "Play / pause (Space)", self.toggle_play)
         self.btn_fwd = button("step_fwd", "Forward one frame (→, scroll, jog wheel)", lambda: self.step(1))
-        self.btn_end = button("last", "End (End)", self.to_end)
-        self.transport_buttons = [self.btn_start, self.btn_back, self.btn_play, self.btn_fwd, self.btn_end]
+        # Loop (where "End" was; the End key still goes to the end). Click to
+        # turn looping on / off; press and hold, or right-click, for the options.
+        self.loop_btn = button("loop", "Loop playback (L) — hold or right-click for loop options.\n"
+                               "Set its start and end with I and O, or drag the teal tabs "
+                               "on the timeline", self.toggle_loop)
+        self.loop_btn.setCheckable(True)
+        self.loop_btn.setPopupMode(QToolButton.ToolButtonPopupMode.DelayedPopup)
+        loop_menu = QMenu(self.loop_btn)
+        loop_menu.addAction("Set loop start here  (I)").triggered.connect(
+            lambda _c=False: self.set_loop_start_here())
+        loop_menu.addAction("Set loop end here  (O)").triggered.connect(
+            lambda _c=False: self.set_loop_end_here())
+        loop_menu.addAction("Loop the whole timeline").triggered.connect(
+            lambda _c=False: self.loop_everything())
+        loop_menu.addSeparator()
+        self.act_loop_clear = loop_menu.addAction("Clear loop")
+        self.act_loop_clear.triggered.connect(lambda _c=False: self.clear_loop())
+        self.loop_btn.setMenu(loop_menu)
+        self.loop_btn.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.loop_btn.customContextMenuRequested.connect(
+            lambda pos: loop_menu.exec(self.loop_btn.mapToGlobal(pos)))
+        self.transport_buttons = [self.btn_start, self.btn_back, self.btn_play, self.btn_fwd, self.loop_btn]
 
         transport = QFrame()
         transport.setObjectName("box")
@@ -220,7 +245,7 @@ class PlayerScreen(QWidget):
         # --- main timeline (bottom centre) ----------------------------------
         self.main_bar = TimelineSlider(self.step, colour=MAIN_BAR_COLOUR, thick=True)
         self.main_bar.set_bar_tip("Main timeline: moves every clip together")
-        self.main_bar.markerMoved.connect(self._timer_flag_moved)
+        self.main_bar.markerMoved.connect(self._marker_moved)
         self.main_bar.valueChanged.connect(self._main_bar_moved)
 
         self.speed_box = QComboBox()
@@ -236,6 +261,7 @@ class PlayerScreen(QWidget):
         self.readout.setFont(mono)
         self.readout.setMinimumWidth(230)
         self.readout.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        self.update_counter()  # time and frame counter: off unless chosen in Settings
 
         bar_box = QFrame()
         bar_box.setObjectName("box")
@@ -303,6 +329,7 @@ class PlayerScreen(QWidget):
         self.active = 0
         self._jog_last = None
         self.timer_mode = None
+        self.loop = None
         self._relayout()
         self.refresh()
         self.activeClipChanged.emit()
@@ -331,6 +358,7 @@ class PlayerScreen(QWidget):
         self.active = min(scene.active, self.views_shown - 1)
         saved_timer = timer_mod.parse(scene.timer)
         self.timer_mode, self.timer_zero = saved_timer if saved_timer else (None, Fraction(0))
+        self.loop = loop_mod.parse(scene.loop)
         self._relayout()
         self.refresh()
         self._loading = False
@@ -353,6 +381,7 @@ class PlayerScreen(QWidget):
         scene.time = str(self.sync.time)
         scene.active = self.active
         scene.timer = ({"mode": self.timer_mode, "zero": str(self.timer_zero)} if self.timer_mode else None)
+        scene.loop = self.loop.to_dict() if self.loop else None
 
     def _changed(self):
         if self.saving and not self._loading:
@@ -765,12 +794,22 @@ class PlayerScreen(QWidget):
         self.timer_mode = None
         self.refresh()
 
-    def _timer_flag_moved(self, position: int):
-        # The orange flag was dragged to `position` (in the lead clip's frames).
+    def _marker_moved(self, key: str, position: int):
+        # A tab on the main timeline was dragged to `position` (in the lead
+        # clip's frames): the timer's zero, or the loop's start or end.
         lead = self.lead()
-        if lead is None or self.timer_mode is None:
+        if lead is None:
             return
-        self.timer_zero = self.sync.lead_time(lead, position)
+        t = self.sync.lead_time(lead, position)
+        gap = 1 / self.sync.tracks[lead].rate  # the loop is at least one frame long
+        if key == "timer" and self.timer_mode is not None:
+            self.timer_zero = t
+        elif key == "loop_start" and self.loop is not None:
+            self.loop = loop_mod.move_start(self.loop, t, gap)
+        elif key == "loop_end" and self.loop is not None:
+            self.loop = loop_mod.move_end(self.loop, t, gap)
+        else:
+            return
         self.refresh()
 
     def _timer_badge_toggled(self, on: bool):
@@ -793,14 +832,14 @@ class PlayerScreen(QWidget):
         self.act_timer_off.setEnabled(self.timer_mode is not None)
         if not active:
             button.setText("Timer\n—")
-            self.main_bar.set_marker(None)
+            self.main_bar.set_marker("timer", None)
             self.timer_badge.hide()
             return
         label = timer_mod.MODES[self.timer_mode]
         text = self.timer_text()
         button.setText(f"{label}\n{text}")
         zero_at = self.sync.tracks[lead].position(self.timer_zero)
-        self.main_bar.set_marker(zero_at, f"Timer zero ({label}) — drag to move it")
+        self.main_bar.set_marker("timer", zero_at, f"Timer zero ({label}) — drag to move it")
         if self.timer_on_video:
             self.timer_badge.setText(f"{label}  {text}")
             self.timer_badge.adjustSize()
@@ -808,6 +847,60 @@ class PlayerScreen(QWidget):
             self.timer_badge.raise_()
         else:
             self.timer_badge.hide()
+
+    # --- loop -------------------------------------------------------------
+    def toggle_loop(self):
+        # L / the loop button: looping on or off. Turned on with no loop set,
+        # it loops the whole timeline (then drag the tabs, or use I and O).
+        if self.lead() is None:
+            return
+        if self.loop is None:
+            self.loop = loop_mod.whole(*self.sync.range())
+        else:
+            self.loop.on = not self.loop.on
+        self.refresh()
+
+    def set_loop_start_here(self):
+        # I: the loop starts at this frame (and looping turns on).
+        if self.lead() is not None:
+            self.loop = loop_mod.set_start(self.loop, self.sync.time, *self.sync.range()) or self.loop
+            self.refresh()
+
+    def set_loop_end_here(self):
+        # O: the loop ends at this frame (and looping turns on).
+        if self.lead() is not None:
+            self.loop = loop_mod.set_end(self.loop, self.sync.time, *self.sync.range()) or self.loop
+            self.refresh()
+
+    def loop_everything(self):
+        if self.lead() is not None:
+            self.loop = loop_mod.whole(*self.sync.range())
+            self.refresh()
+
+    def clear_loop(self):
+        self.loop = None
+        self.refresh()
+
+    def looping(self) -> bool:
+        return self.loop is not None and self.loop.on
+
+    def _update_loop(self, lead: Optional[int]):
+        # The loop button, and the loop's tabs and shading on the main timeline.
+        self.loop_btn.setChecked(self.looping())
+        self.act_loop_clear.setEnabled(self.loop is not None)
+        bar = self.main_bar
+        if lead is None or not self.looping():
+            bar.set_marker("loop_start", None)
+            bar.set_marker("loop_end", None)
+            bar.set_band(None)
+            return
+        track = self.sync.tracks[lead]
+        start, end = track.position(self.loop.start), track.position(self.loop.end)
+        bar.set_marker("loop_start", start, "Loop start (I) — drag to move it",
+                       LOOP_FILL, LOOP_EDGE, shape="start")
+        bar.set_marker("loop_end", end, "Loop end (O) — drag to move it",
+                       LOOP_FILL, LOOP_EDGE, shape="end")
+        bar.set_band(start, end, LOOP_BAND)
 
     # --- jog wheel ----------------------------------------------------------
     def _jog_step(self, n: int):
@@ -872,8 +965,10 @@ class PlayerScreen(QWidget):
         return True
 
     # --- crop / zoom --------------------------------------------------------
-    def _crop_clicked(self):
-        view = self.panes[self.active].view
+    def _crop_clicked(self, pane: VideoPane):
+        # A view's crop button: zoom in (drag a box), or back out.
+        self.set_active(self.panes.index(pane))
+        view = pane.view
         if view.crop is not None:
             view.reset_crop()
         elif view.crop_mode:
@@ -885,20 +980,21 @@ class PlayerScreen(QWidget):
         self._update_overlay()
 
     def _update_overlay(self):
-        pane = self.panes[self.active]
-        view = pane.view
-        self.crop_btn.setEnabled(pane.has_content)
-        self.crop_btn.setChecked(view.crop_mode or view.crop is not None)
-        if view.crop is not None:
-            self.crop_btn.setToolTip("Zoomed in — click to show the whole picture")
-        elif view.crop_mode:
-            self.crop_btn.setToolTip("Drag a box over the picture to zoom into it (click to cancel)")
-        else:
-            self.crop_btn.setToolTip("Crop / zoom: drag a box over the picture to zoom in")
+        # Each view's crop button: shown when it has a clip or board.
+        for i, pane in enumerate(self.panes):
+            pane.view.update_crop_button(i < self.views_shown and pane.has_content)
+
+    def update_counter(self):
+        # The time and frame counter by the timeline (File → Settings → Player).
+        self.readout.setVisible(bool(settings.player.show_counter))
 
     # --- moving -------------------------------------------------------------
     def refresh(self):
         # Show the right frame in every view and update the controls.
+        # Every view starts decoding first, so they decode at the same time
+        # (on separate cores); then each is shown as its frame is ready.
+        for i in range(self.views_shown):
+            self.panes[i].request(self.sync.frame(i))
         for i in range(self.views_shown):
             self.panes[i].show_frame(self.sync.frame(i))
         lead = self.lead()
@@ -925,8 +1021,36 @@ class PlayerScreen(QWidget):
             self.readout.setText("—")
         self._spin_jog(lead)
         self._update_timer(lead)
+        self._update_loop(lead)
         self._update_overlay()
+        self._prefetch(lead)
         self._changed()
+
+    def _prefetch(self, lead: Optional[int]):
+        # Decode the frames likely to come next, in the background: while
+        # playing, the next few (following the loop back to its start);
+        # when paused, a couple either side, for stepping.
+        if lead is None:
+            return
+        playing = self.timer.isActive()
+        steps = (range(1, PREFETCH_PLAYING + 1) if playing
+                 else [1, -1] + list(range(2, PREFETCH_STEPPING + 1)) + list(range(-2, -PREFETCH_STEPPING - 1, -1)))
+        times = [self._time_after(lead, k, playing) for k in steps]
+        for i in range(self.views_shown):
+            track = self.sync.tracks[i]
+            if track is not None:
+                self.panes[i].prefetch([track.frame_at(t) for t in times])
+
+    def _time_after(self, lead: int, k: int, playing: bool) -> Fraction:
+        # The scene time k frames (of the lead clip) from now; while playing a
+        # loop, wrapping from its end back to its start like playback does.
+        pos = self.sync.lead_position(lead) + k
+        if playing and self.looping():
+            track = self.sync.tracks[lead]
+            start, end = track.position(self.loop.start), track.position(self.loop.end)
+            if start <= pos - k <= end < pos:
+                pos = start + (pos - end - 1) % (end - start + 1)
+        return self.sync.lead_time(lead, pos)
 
     def step(self, n: int):
         # Move every clip n frames (of the selected clip).
@@ -980,11 +1104,16 @@ class PlayerScreen(QWidget):
         lead = self.lead()
         if lead is None:
             return
-        if self.sync.at_end():
+        if self.looping():
+            self.sync.seek(loop_mod.play_from(self.loop, self.sync.time))
+            if loop_mod.wraps(self.loop, self.sync.time, self.sync.at_end()):
+                self.sync.seek(self.loop.start)  # parked on the loop's end
+        elif self.sync.at_end():
             self.sync.to_start()
         rate = float(self.sync.tracks[lead].rate)
         self.timer.start(max(1, round(1000 / (rate * self.speed))))
         self.btn_play.setIcon(self.icon_pause)
+        self.refresh()  # after starting, so it decodes ahead for playing
 
     def pause(self):
         self.timer.stop()
@@ -999,10 +1128,16 @@ class PlayerScreen(QWidget):
 
     def _tick(self):
         lead = self.lead()
-        if lead is None or self.sync.at_end():
+        if lead is None:
             self.pause()
             return
-        self.sync.step(1, lead)
+        if loop_mod.wraps(self.loop, self.sync.time, self.sync.at_end()):
+            self.sync.seek(self.loop.start)  # back to the start of the loop
+        elif self.sync.at_end():
+            self.pause()
+            return
+        else:
+            self.sync.step(1, lead)
         self.refresh()
 
     def _speed_changed(self, _index):

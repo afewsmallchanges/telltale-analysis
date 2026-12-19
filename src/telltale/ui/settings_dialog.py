@@ -5,6 +5,7 @@ from __future__ import annotations
 from PySide6.QtCore import Qt
 from PySide6.QtGui import QColor, QFont, QPainter
 from PySide6.QtWidgets import (
+    QCheckBox,
     QComboBox,
     QDialog,
     QDialogButtonBox,
@@ -160,7 +161,7 @@ class SettingsDialog(QDialog):
         self.scheme.currentIndexChanged.connect(
             lambda _i: theme.apply(str(self.scheme.currentData())))
         scheme_note = QLabel("System follows your computer's light / dark setting, and "
-                             "changes when it does. The video area stays dark in both.")
+                             "changes when it does.")
         scheme_note.setWordWrap(True)
         scheme_note.setStyleSheet("color: gray;")
         look_form = QFormLayout()
@@ -171,9 +172,18 @@ class SettingsDialog(QDialog):
         look_layout.addWidget(scheme_note)
         look_layout.addStretch()
 
+        # Player tab
+        self.show_counter = QCheckBox("Show the time and frame number by the timeline")
+        self.show_counter.setChecked(bool(settings.player.show_counter))
+        player_tab = QWidget()
+        player_layout = QVBoxLayout(player_tab)
+        player_layout.addWidget(self.show_counter)
+        player_layout.addStretch()
+
         tabs = QTabWidget()
         tabs.addTab(scroll_tab, "Scroll && jog wheel")
         tabs.addTab(draw_tab, "Drawing")
+        tabs.addTab(player_tab, "Player")
         tabs.addTab(look_tab, "Appearance")
 
         layout = QVBoxLayout(self)
@@ -206,6 +216,7 @@ class SettingsDialog(QDialog):
         self.hold.setValue(settings.DrawingSettings().hold_seconds)
         self.thickness.setValue(settings.DrawingSettings().line_width)
         self.scheme.setCurrentIndex(self.scheme.findData(settings.AppearanceSettings().colour_scheme))
+        self.show_counter.setChecked(settings.PlayerSettings().show_counter)
 
     def accept(self):
         self._apply_live()
@@ -215,6 +226,8 @@ class SettingsDialog(QDialog):
         settings.drawing.save()
         settings.appearance.colour_scheme = str(self.scheme.currentData())
         settings.appearance.save()
+        settings.player.show_counter = self.show_counter.isChecked()
+        settings.player.save()
         super().accept()
 
     def reject(self):
