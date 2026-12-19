@@ -9,9 +9,9 @@ Features currently implemented
 - [x] more natural action button locations (particularly for import windows)
 - [x] Rework shortcuts page
 - [x] tutorial page
+- [x] Mac version
 
 ## In Development
-- [] Mac compatability
 - [] Audio during realtime playback
 - [] Improved touchscreen support
 - [] Basic pre-import video trim tools (to help save space)

@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import sys
 from pathlib import Path
 from typing import Callable, Optional
 
@@ -36,6 +37,7 @@ from .player import PlayerScreen
 from .settings_dialog import SettingsDialog
 
 APP_TITLE = "Telltale Analysis"
+MACOS = sys.platform == "darwin"
 VIDEO_EXTENSIONS = {".mp4", ".mov", ".mkv", ".avi", ".mts", ".m2ts", ".ts", ".webm", ".mxf", ".m4v", ".lrv", ".insv", ".wmv"}
 VIDEO_FILTER = ("Video files (" + " ".join(f"*{e}" for e in sorted(VIDEO_EXTENSIONS)) + ");;All files (*)")
 PICTURE_FILTER = ("Pictures and diagrams (" + " ".join(f"*{e}" for e in sorted(IMAGE_EXTENSIONS)) + ");;All files (*)")
@@ -143,6 +145,8 @@ class MainWindow(QMainWindow):
         edit_menu = mb.addMenu("&Edit")
         self.act_rename = self._action(edit_menu, "&Rename…", self.home.rename_selected, "F2")
         self.act_delete = self._action(edit_menu, "&Delete", self._delete, "Delete")
+        if MACOS:  # a Mac's "delete" key is Backspace
+            self.act_delete.setShortcuts([QKeySequence("Delete"), QKeySequence("Backspace")])
         self.act_delete.setToolTip("Player: delete the selected drawing. "
                                    "Scenes tab: delete the selected scenes. "
                                    "Clips tab: remove the selected clips from the project. "
@@ -161,7 +165,9 @@ class MainWindow(QMainWindow):
         self.act_library = self._action(view_menu, "&Library", self.show_library, "Ctrl+1")
         self.act_player = self._action(view_menu, "&Player", self.show_player, "Ctrl+2")
         view_menu.addSeparator()
-        self._action(view_menu, "&Full screen", self.toggle_fullscreen, "F11")
+        act_full = self._action(view_menu, "&Full screen", self.toggle_fullscreen, "F11")
+        if MACOS:  # F11 shows the desktop on a Mac: use its usual ⌃⌘F
+            act_full.setShortcuts([QKeySequence(QKeySequence.StandardKey.FullScreen)])
         scheme_menu = view_menu.addMenu("&Colour scheme")
         scheme_group = QActionGroup(self)
         scheme_group.setExclusive(True)
@@ -204,12 +210,13 @@ class MainWindow(QMainWindow):
             "Home": p.to_start,
             "End": p.to_end,
             "F": self.toggle_fullscreen,
-            "Backspace": p.delete_selected_drawing,
             "T": p.set_timer_zero_here,
             "L": p.toggle_loop,
             "I": p.set_loop_start_here,
             "O": p.set_loop_end_here,
         }
+        if not MACOS:  # on a Mac, Backspace is Edit → Delete's key (the same thing here)
+            keys["Backspace"] = p.delete_selected_drawing
         for n in range(1, 5):  # Ctrl+Shift+1..4: number of views
             keys[f"Ctrl+Shift+{n}"] = lambda n=n: p.set_view_count(n)
         for seq, slot in keys.items():
