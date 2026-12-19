@@ -2,6 +2,16 @@
 # Colour schemes: Light, Dark, or System (follows the computer's setting,
 # and changes along with it). Chosen in File → Settings → Appearance or
 # View → Colour scheme, and applied straight away without a restart.
+#
+# How a widget follows the scheme:
+#   - Most widgets just use the palette, which apply() sets.
+#   - Widgets with a style sheet, or an icon, register a hook with
+#     on_change() / styled(): it runs now and again after every change.
+#   - Widgets that paint themselves read current() in paintEvent; every
+#     widget is repainted after a change.
+# The bars around the picture follow the scheme (black / white), but the
+# controls drawn on top of the video (timer badge, crop and split buttons)
+# stay dark in both, so they look the same over any footage.
 
 from __future__ import annotations
 
@@ -54,7 +64,7 @@ class Theme:
     jog_arrows: str
     picker_free: str     # layout picker cells
     picker_blocked: str
-    
+
     @property
     def is_dark(self) -> bool:
         return self.name == "dark"
@@ -141,6 +151,10 @@ def apply(m: Optional[str] = None):
             for hook in getattr(w, "_theme_hooks", ()):
                 hook(_current)
         for w in widgets:
+            # A widget with a style sheet keeps the palette it had when the
+            # sheet was applied, so it would stay in the old scheme (e.g. the
+            # Timer button). Re-applying the sheet, changed by a marker
+            # comment naming the scheme, makes Qt style it afresh.
             sheet = w.styleSheet()
             if sheet:
                 w.setStyleSheet(_marked(sheet, _current.name))
@@ -150,6 +164,8 @@ def apply(m: Optional[str] = None):
 
 
 def on_change(widget: QWidget, hook: Callable[[Theme], object], now: bool = True):
+    # Run hook(theme) now (unless now=False), and again whenever the colour
+    # scheme changes (for as long as `widget` exists).
     hooks = getattr(widget, "_theme_hooks", None)
     if hooks is None:
         hooks = []
@@ -160,6 +176,10 @@ def on_change(widget: QWidget, hook: Callable[[Theme], object], now: bool = True
 
 
 def keep_dark(*widgets: QWidget):
+    # These widgets stay in the dark scheme whatever the app uses: for
+    # controls that sit on top of the video. A palette set on a widget
+    # itself isn't replaced when the app's palette changes. (Pop-up menus
+    # they open don't take it on: menus are windows of their own.)
     for w in widgets:
         w.setPalette(_palette(DARK))
 
@@ -175,7 +195,6 @@ _MARK = re.compile(r"\s*/\* scheme: \w+ \*/\s*$")
 
 def _marked(sheet: str, name: str) -> str:
     return f"{_MARK.sub('', sheet)}\n/* scheme: {name} */"
-
 
 def _palette(t: Theme) -> QPalette:
     R, G = QPalette.ColorRole, QPalette.ColorGroup

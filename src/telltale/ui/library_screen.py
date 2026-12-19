@@ -137,7 +137,6 @@ def scene_icon(clips: list, rows: int = 0, cols: int = 0) -> QIcon:
             p.drawPixmap(int(cell.x() + (cell.width() - scaled.width()) / 2),
                          int(cell.y() + (cell.height() - scaled.height()) / 2), scaled)
         else:
-            # p.setPen(QPen(QColor(90, 90, 98), 2, Qt.PenStyle.DashLine))
             p.setPen(QPen(QColor(t.add), 2, Qt.PenStyle.DashLine))  # like an empty view's "+"
             p.drawRect(cell.adjusted(6, 6, -6, -6))
             f = p.font()
@@ -480,7 +479,10 @@ class LibraryScreen(QWidget):
         split.setSizes([230, 900])
         split.setChildrenCollapsible(False)
 
+        # Scene thumbnails are pictures drawn in the scheme's colours: redraw
+        # them when it changes.
         theme.on_change(self, lambda _t: self._show_entry(), now=False)
+
         layout = QVBoxLayout(self)
         layout.setContentsMargins(0, 0, 0, 0)
         layout.addWidget(split)

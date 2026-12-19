@@ -106,6 +106,7 @@ class MainWindow(QMainWindow):
         self._build_player_shortcuts()
         # Connected after the menus exist, as it updates them.
         self.stack.currentChanged.connect(lambda _i: self._update_state())
+        # The player's Scenes panel thumbnails, redrawn in a new colour scheme
         theme.on_change(self, lambda _t: self._refresh_scenes_panel(), now=False)
         self.show_library()
 
@@ -935,7 +936,7 @@ class MainWindow(QMainWindow):
         self._sync_scheme_actions()  # the colour scheme may have changed there
 
     def set_colour_scheme(self, mode: str):
-        # View -> Colour scheme: System / Light / Dark, applied straight away and kept.
+        # View → Colour scheme: System / Light / Dark, applied straight away and kept.
         settings.appearance.colour_scheme = mode
         settings.appearance.save()
         theme.apply()

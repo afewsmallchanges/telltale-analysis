@@ -18,7 +18,7 @@ from fractions import Fraction
 from typing import Optional
 
 from PySide6.QtCore import QEvent, QSize, Qt, QTimer, Signal
-from PySide6.QtGui import QFont, QColor
+from PySide6.QtGui import QColor, QFont
 from PySide6.QtWidgets import (
     QComboBox,
     QFrame,
@@ -52,12 +52,13 @@ LOOP_FILL = QColor("#14b8c4")      # loop start / end tabs (teal: not the timer'
 LOOP_EDGE = QColor("#0b7680")
 LOOP_BAND = QColor(20, 184, 196, 90)   # the looped stretch, shaded on the timeline
 SPEEDS = [("1×", 1.0), ("½×", 0.5), ("¼×", 0.25), ("⅒×", 0.1)]
-
 def box_style(t: theme.Theme) -> str:
     return f"QFrame#box {{ border: 1px solid {t.border}; border-radius: 5px; }}"
 
 
 SAVE_DELAY_MS = 800  # scene changes are saved this long after the last change
+PREFETCH_PLAYING = 4   # frames decoded ahead of the playhead while playing
+PREFETCH_STEPPING = 2  # frames decoded either side when paused (for stepping)
 
 
 class PlayerScreen(QWidget):
@@ -182,9 +183,9 @@ class PlayerScreen(QWidget):
             b.setIconSize(QSize(18, 18))
             b.setFocusPolicy(Qt.FocusPolicy.NoFocus)
             ol.addWidget(b)
+        # On the video: dark in both colour schemes (the split pop-up keeps the app's)
         theme.keep_dark(self.overlay, self.crop_btn, self.split_btn)
         self.video_area.installEventFilter(self)
-
 
         # --- transport (bottom left) ----------------------------------------
         self.icon_play = icon("play")
@@ -276,7 +277,6 @@ class PlayerScreen(QWidget):
         bl.addSpacing(8)
         bl.addWidget(self.loop_btn)
         bl.addWidget(self.speed_box)
-        bl.addWidget(self.speed_box)
         bl.addWidget(self.readout)
 
         # --- put it together ------------------------------------------------
@@ -340,7 +340,8 @@ class PlayerScreen(QWidget):
         self.refresh()
         self.activeClipChanged.emit()
 
-    def load_scene(self, scene: Scene, clips: dict[str, ClipInfo], boards: Optional[dict[str, BoardInfo]] = None):
+    def load_scene(self, scene: Scene, clips: dict[str, ClipInfo],
+                   boards: Optional[dict[str, BoardInfo]] = None):
         # Show a saved scene: its views, clips, boards, sync, zoom and position.
         # `clips` / `boards`: the libraries by id (missing ones show as empty views).
         self.clear()
@@ -800,6 +801,8 @@ class PlayerScreen(QWidget):
         self.refresh()
 
     def _marker_moved(self, key: str, position: int):
+        # A tab on the main timeline was dragged to `position` (in the lead
+        # clip's frames): the timer's zero, or the loop's start or end.
         lead = self.lead()
         if lead is None:
             return
@@ -995,6 +998,10 @@ class PlayerScreen(QWidget):
     # --- moving -------------------------------------------------------------
     def refresh(self):
         # Show the right frame in every view and update the controls.
+        # Every view starts decoding first, so they decode at the same time
+        # (on separate cores); then each is shown as its frame is ready.
+        for i in range(self.views_shown):
+            self.panes[i].request(self.sync.frame(i))
         for i in range(self.views_shown):
             self.panes[i].show_frame(self.sync.frame(i))
         lead = self.lead()
@@ -1010,7 +1017,8 @@ class PlayerScreen(QWidget):
             self.main_bar.setRange(0, 0)
         self.main_bar.blockSignals(False)
 
-        for w in self.transport_buttons + [self.main_bar, self.speed_box, self.tools.jog]:
+        for w in self.transport_buttons + [self.main_bar, self.speed_box, self.tools.jog,
+                                           self.loop_btn]:
             w.setEnabled(has)
         if has:
             s = self.panes[lead].source
@@ -1019,16 +1027,38 @@ class PlayerScreen(QWidget):
             self.readout.setText(f"{s.timecode(n)}   frame {n + 1:>{width}}/{s.frame_count}")
         else:
             self.readout.setText("—")
-
-        for w in self.transport_buttons + [self.main_bar, self.speed_box, self.tools.jog,
-                                           self.loop_btn]:
-            w.setEnabled(has)
-
         self._spin_jog(lead)
         self._update_timer(lead)
         self._update_loop(lead)
         self._update_overlay()
+        self._prefetch(lead)
         self._changed()
+
+    def _prefetch(self, lead: Optional[int]):
+        # Decode the frames likely to come next, in the background: while
+        # playing, the next few (following the loop back to its start);
+        # when paused, a couple either side, for stepping.
+        if lead is None:
+            return
+        playing = self.timer.isActive()
+        steps = (range(1, PREFETCH_PLAYING + 1) if playing
+                 else [1, -1] + list(range(2, PREFETCH_STEPPING + 1)) + list(range(-2, -PREFETCH_STEPPING - 1, -1)))
+        times = [self._time_after(lead, k, playing) for k in steps]
+        for i in range(self.views_shown):
+            track = self.sync.tracks[i]
+            if track is not None:
+                self.panes[i].prefetch([track.frame_at(t) for t in times])
+
+    def _time_after(self, lead: int, k: int, playing: bool) -> Fraction:
+        # The scene time k frames (of the lead clip) from now; while playing a
+        # loop, wrapping from its end back to its start like playback does.
+        pos = self.sync.lead_position(lead) + k
+        if playing and self.looping():
+            track = self.sync.tracks[lead]
+            start, end = track.position(self.loop.start), track.position(self.loop.end)
+            if start <= pos - k <= end < pos:
+                pos = start + (pos - end - 1) % (end - start + 1)
+        return self.sync.lead_time(lead, pos)
 
     def step(self, n: int):
         # Move every clip n frames (of the selected clip).
@@ -1088,10 +1118,10 @@ class PlayerScreen(QWidget):
                 self.sync.seek(self.loop.start)  # parked on the loop's end
         elif self.sync.at_end():
             self.sync.to_start()
-        self.refresh()
         rate = float(self.sync.tracks[lead].rate)
         self.timer.start(max(1, round(1000 / (rate * self.speed))))
         self.btn_play.setIcon(self.icon_pause)
+        self.refresh()  # after starting, so it decodes ahead for playing
 
     def pause(self):
         self.timer.stop()

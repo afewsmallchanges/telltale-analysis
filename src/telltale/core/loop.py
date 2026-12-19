@@ -1,4 +1,12 @@
-# core/loop.py
+# loop.py
+# Loop playback: playing between a start and an end point over and over.
+#
+# Both points are moments on the scene's master clock (exact Fractions, like
+# the timer's zero in timer.py), so a loop stays on the same moment in split
+# view, whichever clip is selected. The end point is included: playback
+# shows the end frame, then jumps back to the start.
+#
+# Saved with the scene as {"start": "12/5", "end": "37/5", "on": true}.
 
 from __future__ import annotations
 

@@ -160,7 +160,7 @@ class SettingsDialog(QDialog):
         self.scheme.currentIndexChanged.connect(
             lambda _i: theme.apply(str(self.scheme.currentData())))
         scheme_note = QLabel("System follows your computer's light / dark setting, and "
-                             "changes when it does. The video area stays dark in both.")
+                             "changes when it does.")
         scheme_note.setWordWrap(True)
         scheme_note.setStyleSheet("color: gray;")
         look_form = QFormLayout()
