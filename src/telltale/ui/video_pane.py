@@ -55,6 +55,7 @@ class PaneView(QGraphicsView):
     editStarted = Signal()             # about to move the selected drawing
     editFinished = Signal(bool)        # done moving it (True if it actually moved)
     resized = Signal()                 # its size on screen changed
+    cropButtonClicked = Signal()       # its crop / zoom button (top left)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -114,6 +115,26 @@ class PaneView(QGraphicsView):
         self.clear_btn.clicked.connect(lambda _c=False: self.clearRequested.emit())
         self.clear_btn.hide()
 
+        # Crop / zoom button, top left of the picture. It sits on the video,
+        # so it's dark in both colour schemes.
+        self.crop_box = QFrame(self.viewport())
+        self.crop_box.setObjectName("cropBox")
+        self.crop_box.setStyleSheet(
+            "QFrame#cropBox { background: rgba(0, 0, 0, 150); border-radius: 5px; }")
+        self.crop_btn = QToolButton(self.crop_box)
+        set_icon(self.crop_btn, "crop", on_video=True)
+        self.crop_btn.setCheckable(True)
+        self.crop_btn.setAutoRaise(True)
+        self.crop_btn.setIconSize(QSize(20, 20))
+        self.crop_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.crop_btn.clicked.connect(lambda _c=False: self.cropButtonClicked.emit())
+        box_layout = QHBoxLayout(self.crop_box)
+        box_layout.setContentsMargins(3, 3, 3, 3)
+        box_layout.addWidget(self.crop_btn)
+        theme.keep_dark(self.crop_box, self.crop_btn)
+        self.crop_box.hide()
+        self.place_crop_button()
+
     # --- picture ------------------------------------------------------------
     def set_size(self, w: int, h: int):
         # The video's full size: the scene (and drawings) are in its pixels,
@@ -171,6 +192,37 @@ class PaneView(QGraphicsView):
         self.fit()
         self.place_clear_button()
         self.resized.emit()
+
+    def scrollContentsBy(self, dx: int, dy: int):
+        # Qt moves the viewport's child widgets along when the picture
+        # scrolls (zooming in centres on the crop by scrolling), so put the
+        # buttons back where they belong.
+        super().scrollContentsBy(dx, dy)
+        self.place_crop_button()
+        if self.clear_btn.isVisible():
+            self.place_clear_button()
+
+    def place_crop_button(self):
+        # Top left of the picture area.
+        self.crop_box.move(8, 8)
+        self.crop_box.raise_()
+
+    def update_crop_button(self, shown: bool):
+        # Show the crop button (for a view with a clip or board) and whether
+        # it's zooming / zoomed in.
+        self.crop_box.setVisible(shown)
+        if not shown:
+            return
+        self.crop_btn.setChecked(self.crop_mode or self.crop is not None)
+        if self.crop is not None:
+            tip = "Zoomed in — click to show the whole picture"
+        elif self.crop_mode:
+            tip = "Drag a box over the picture to zoom into it (click to cancel)"
+        else:
+            tip = "Crop / zoom: drag a box over the picture to zoom in"
+        self.crop_btn.setToolTip(tip)
+        self.crop_box.adjustSize()
+        self.place_crop_button()
 
     def place_clear_button(self):
         # "Clear Drawings" sits at the top middle of the picture area.
@@ -363,6 +415,7 @@ class VideoPane(QFrame):
 
     activated = Signal()          # clicked: make this the selected pane
     addRequested = Signal()       # its "+" was clicked, or "Replace…": choose a clip or board
+    cropRequested = Signal()        # its crop / zoom button was clicked
     removeClipRequested = Signal()  # ✕ on a view with a clip or board: empty it (shows "+")
     closeRequested = Signal()       # ✕ on an empty view: close the view
     stepRequested = Signal(int)   # scrolled over the picture: move all clips
@@ -392,6 +445,7 @@ class VideoPane(QFrame):
         self._resize_timer.timeout.connect(self._redraw)
         self.view.resized.connect(self._resize_timer.start)
         self.view.cropChanged.connect(self._redraw)
+        self.view.cropButtonClicked.connect(self.cropRequested.emit)
 
         # Empty view: a big "+" to add a clip
         self.add_btn = QToolButton()

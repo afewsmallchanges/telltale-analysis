@@ -62,10 +62,10 @@ SHORTCUTS = [
         ("Zero at this frame", "T (starts the timer if it's off)"),
     ]),
     ("Loop", [
-        ("Loop on / off", "L, or the loop button by the timeline"),
+        ("Loop on / off", "L, or the loop button by the play controls"),
         ("Loop starts / ends at this frame", "I / O (turns looping on)"),
         ("Move the start or end", "Drag the teal tabs on the main timeline"),
-        ("Loop everything, or clear it", "The loop button's arrow"),
+        ("Loop everything, or clear it", "Hold or right-click the loop button"),
     ]),
     ("Split view", [
         ("Choose a layout", "Split button, then pick rows × columns"),

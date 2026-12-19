@@ -934,6 +934,7 @@ class MainWindow(QMainWindow):
         self.player.pause()
         SettingsDialog(self).exec()
         self._sync_scheme_actions()  # the colour scheme may have changed there
+        self.player.update_counter()
 
     def set_colour_scheme(self, mode: str):
         # View → Colour scheme: System / Light / Dark, applied straight away and kept.

@@ -72,6 +72,13 @@ class AppearanceSettings(_Group):
     GROUP: ClassVar[str] = "appearance"
 
 
+@dataclass
+class PlayerSettings(_Group):
+    show_counter: bool = False        # time and frame number next to the main timeline
+
+    GROUP: ClassVar[str] = "player"
+
+
 # Small values the UI remembers between sessions (e.g. last selected project).
 def ui_value(key: str, default=None):
     return _store().value(f"ui/{key}", default)
@@ -87,3 +94,4 @@ def set_ui_value(key: str, value):
 wheel = WheelSettings.load()
 drawing = DrawingSettings.load()
 appearance = AppearanceSettings.load()
+player = PlayerSettings.load()

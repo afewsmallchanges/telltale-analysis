@@ -3,7 +3,7 @@
 #
 #   +---------+---------------------------+--------------+
 #   | Tools   |  video area: 1-4 views    | Clip Library |
-#   | jog     |           [crop][split] ▲ |              |
+#   | jog     | [crop] each view  [split] |              |
 #   +---------+---------------------------+              |
 #   |transport|  main timeline            |      +       |
 #   +---------+---------------------------+--------------+
@@ -128,6 +128,7 @@ class PlayerScreen(QWidget):
             pane.addRequested.connect(lambda p=pane: self._add_clicked(self.panes.index(p)))
             pane.closeRequested.connect(lambda p=pane: self.close_view(self.panes.index(p)))
             pane.removeClipRequested.connect(lambda p=pane: self.remove_clip(self.panes.index(p)))
+            pane.cropRequested.connect(lambda p=pane: self._crop_clicked(p))
             pane.view.clearRequested.connect(lambda p=pane: self.clear_view_drawings(p))
             pane.view.contextRequested.connect(lambda pos, p=pane: self._view_menu(p, pos))
             pane.view.selectionChanged.connect(lambda p=pane: self._selection_changed(p))
@@ -160,10 +161,7 @@ class PlayerScreen(QWidget):
         self.overlay = QFrame(self.video_area)
         self.overlay.setObjectName("overlay")
         self.overlay.setStyleSheet("QFrame#overlay { background: rgba(0, 0, 0, 150); border-radius: 5px; }")
-        self.crop_btn = QToolButton()
-        set_icon(self.crop_btn, "crop", on_video=True)  # sits on the video: always light
-        self.crop_btn.setCheckable(True)
-        self.crop_btn.clicked.connect(lambda _c=False: self._crop_clicked())
+        # (each view has its own crop button, top left of its picture)
         self.split_btn = QToolButton()
         set_icon(self.split_btn, "split", on_video=True)
         self.split_btn.setToolTip("Split view: compare up to 4 clips")
@@ -178,13 +176,12 @@ class PlayerScreen(QWidget):
         ol = QHBoxLayout(self.overlay)
         ol.setContentsMargins(3, 3, 3, 3)
         ol.setSpacing(2)
-        for b in (self.crop_btn, self.split_btn):
-            b.setAutoRaise(True)
-            b.setIconSize(QSize(18, 18))
-            b.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-            ol.addWidget(b)
+        self.split_btn.setAutoRaise(True)
+        self.split_btn.setIconSize(QSize(18, 18))
+        self.split_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        ol.addWidget(self.split_btn)
         # On the video: dark in both colour schemes (the split pop-up keeps the app's)
-        theme.keep_dark(self.overlay, self.crop_btn, self.split_btn)
+        theme.keep_dark(self.overlay, self.split_btn)
         self.video_area.installEventFilter(self)
 
         # --- transport (bottom left) ----------------------------------------
@@ -210,8 +207,28 @@ class PlayerScreen(QWidget):
         self.btn_back = button("step_back", "Back one frame (←, scroll, jog wheel)", lambda: self.step(-1))
         self.btn_play = button("play", "Play / pause (Space)", self.toggle_play)
         self.btn_fwd = button("step_fwd", "Forward one frame (→, scroll, jog wheel)", lambda: self.step(1))
-        self.btn_end = button("last", "End (End)", self.to_end)
-        self.transport_buttons = [self.btn_start, self.btn_back, self.btn_play, self.btn_fwd, self.btn_end]
+        # Loop (where "End" was; the End key still goes to the end). Click to
+        # turn looping on / off; press and hold, or right-click, for the options.
+        self.loop_btn = button("loop", "Loop playback (L) — hold or right-click for loop options.\n"
+                               "Set its start and end with I and O, or drag the teal tabs "
+                               "on the timeline", self.toggle_loop)
+        self.loop_btn.setCheckable(True)
+        self.loop_btn.setPopupMode(QToolButton.ToolButtonPopupMode.DelayedPopup)
+        loop_menu = QMenu(self.loop_btn)
+        loop_menu.addAction("Set loop start here  (I)").triggered.connect(
+            lambda _c=False: self.set_loop_start_here())
+        loop_menu.addAction("Set loop end here  (O)").triggered.connect(
+            lambda _c=False: self.set_loop_end_here())
+        loop_menu.addAction("Loop the whole timeline").triggered.connect(
+            lambda _c=False: self.loop_everything())
+        loop_menu.addSeparator()
+        self.act_loop_clear = loop_menu.addAction("Clear loop")
+        self.act_loop_clear.triggered.connect(lambda _c=False: self.clear_loop())
+        self.loop_btn.setMenu(loop_menu)
+        self.loop_btn.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.loop_btn.customContextMenuRequested.connect(
+            lambda pos: loop_menu.exec(self.loop_btn.mapToGlobal(pos)))
+        self.transport_buttons = [self.btn_start, self.btn_back, self.btn_play, self.btn_fwd, self.loop_btn]
 
         transport = QFrame()
         transport.setObjectName("box")
@@ -231,29 +248,6 @@ class PlayerScreen(QWidget):
         self.main_bar.markerMoved.connect(self._marker_moved)
         self.main_bar.valueChanged.connect(self._main_bar_moved)
 
-        # Loop: click to turn looping on / off; the arrow has the other options
-        self.loop_btn = QToolButton()
-        set_icon(self.loop_btn, "loop")
-        self.loop_btn.setCheckable(True)
-        self.loop_btn.setAutoRaise(True)
-        self.loop_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.loop_btn.setIconSize(QSize(20, 20))
-        self.loop_btn.setToolTip("Loop playback (L). Set its start and end with I and O,\n"
-                                 "or drag the teal tabs on the timeline")
-        self.loop_btn.setPopupMode(QToolButton.ToolButtonPopupMode.MenuButtonPopup)
-        self.loop_btn.clicked.connect(lambda _c=False: self.toggle_loop())
-        loop_menu = QMenu(self.loop_btn)
-        loop_menu.addAction("Set loop start here  (I)").triggered.connect(
-            lambda _c=False: self.set_loop_start_here())
-        loop_menu.addAction("Set loop end here  (O)").triggered.connect(
-            lambda _c=False: self.set_loop_end_here())
-        loop_menu.addAction("Loop the whole timeline").triggered.connect(
-            lambda _c=False: self.loop_everything())
-        loop_menu.addSeparator()
-        self.act_loop_clear = loop_menu.addAction("Clear loop")
-        self.act_loop_clear.triggered.connect(lambda _c=False: self.clear_loop())
-        self.loop_btn.setMenu(loop_menu)
-
         self.speed_box = QComboBox()
         self.speed_box.setFocusPolicy(Qt.FocusPolicy.NoFocus)
         self.speed_box.setToolTip("Playback speed")
@@ -267,6 +261,7 @@ class PlayerScreen(QWidget):
         self.readout.setFont(mono)
         self.readout.setMinimumWidth(230)
         self.readout.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
+        self.update_counter()  # time and frame counter: off unless chosen in Settings
 
         bar_box = QFrame()
         bar_box.setObjectName("box")
@@ -275,7 +270,6 @@ class PlayerScreen(QWidget):
         bl.setContentsMargins(12, 6, 10, 6)
         bl.addWidget(self.main_bar, 1)
         bl.addSpacing(8)
-        bl.addWidget(self.loop_btn)
         bl.addWidget(self.speed_box)
         bl.addWidget(self.readout)
 
@@ -971,8 +965,10 @@ class PlayerScreen(QWidget):
         return True
 
     # --- crop / zoom --------------------------------------------------------
-    def _crop_clicked(self):
-        view = self.panes[self.active].view
+    def _crop_clicked(self, pane: VideoPane):
+        # A view's crop button: zoom in (drag a box), or back out.
+        self.set_active(self.panes.index(pane))
+        view = pane.view
         if view.crop is not None:
             view.reset_crop()
         elif view.crop_mode:
@@ -984,16 +980,13 @@ class PlayerScreen(QWidget):
         self._update_overlay()
 
     def _update_overlay(self):
-        pane = self.panes[self.active]
-        view = pane.view
-        self.crop_btn.setEnabled(pane.has_content)
-        self.crop_btn.setChecked(view.crop_mode or view.crop is not None)
-        if view.crop is not None:
-            self.crop_btn.setToolTip("Zoomed in — click to show the whole picture")
-        elif view.crop_mode:
-            self.crop_btn.setToolTip("Drag a box over the picture to zoom into it (click to cancel)")
-        else:
-            self.crop_btn.setToolTip("Crop / zoom: drag a box over the picture to zoom in")
+        # Each view's crop button: shown when it has a clip or board.
+        for i, pane in enumerate(self.panes):
+            pane.view.update_crop_button(i < self.views_shown and pane.has_content)
+
+    def update_counter(self):
+        # The time and frame counter by the timeline (File → Settings → Player).
+        self.readout.setVisible(bool(settings.player.show_counter))
 
     # --- moving -------------------------------------------------------------
     def refresh(self):
@@ -1017,8 +1010,7 @@ class PlayerScreen(QWidget):
             self.main_bar.setRange(0, 0)
         self.main_bar.blockSignals(False)
 
-        for w in self.transport_buttons + [self.main_bar, self.speed_box, self.tools.jog,
-                                           self.loop_btn]:
+        for w in self.transport_buttons + [self.main_bar, self.speed_box, self.tools.jog]:
             w.setEnabled(has)
         if has:
             s = self.panes[lead].source

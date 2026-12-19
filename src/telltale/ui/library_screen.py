@@ -15,7 +15,7 @@ from __future__ import annotations
 
 from typing import Callable, Optional
 
-from PySide6.QtCore import QRectF, QSize, Qt, Signal
+from PySide6.QtCore import QPointF, QRectF, QSize, Qt, Signal
 from PySide6.QtGui import QColor, QIcon, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (
     QAbstractItemView,
@@ -147,10 +147,52 @@ def scene_icon(clips: list, rows: int = 0, cols: int = 0) -> QIcon:
     return QIcon(pm)
 
 
-# --- clip grid --------------------------------------------------------------
+# --- grids, with a "+" tile ---------------------------------------------------
 
-class ClipGrid(QListWidget):
-    # Thumbnail grid of clips. Used on the start screen and in "Add from library".
+ADD_ID = "__add__"   # ROLE_ID of a grid's "+" tile
+
+
+def add_tile_icon(size: QSize) -> QIcon:
+    # A dashed box with a "+", like an empty view in the player.
+    t = theme.current()
+    w, h = size.width(), size.height()
+    pm = QPixmap(w * 2, h * 2)
+    pm.setDevicePixelRatio(2)  # sharp on high-DPI screens
+    pm.fill(Qt.GlobalColor.transparent)
+    p = QPainter(pm)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing)
+    p.setPen(QPen(QColor(t.border), 2, Qt.PenStyle.DashLine))
+    p.setBrush(Qt.BrushStyle.NoBrush)
+    p.drawRoundedRect(QRectF(2, 2, w - 4, h - 4), 10, 10)
+    pen = QPen(QColor(t.add), 4)
+    pen.setCapStyle(Qt.PenCapStyle.FlatCap)
+    p.setPen(pen)
+    arm = min(w, h) * 0.2
+    p.drawLine(QPointF(w / 2 - arm, h / 2), QPointF(w / 2 + arm, h / 2))
+    p.drawLine(QPointF(w / 2, h / 2 - arm), QPointF(w / 2, h / 2 + arm))
+    p.end()
+    return QIcon(pm)
+
+
+def add_tile_item(icon_size: QSize, text: str, tip: str = "") -> QListWidgetItem:
+    # The "+" tile: last in a grid, can't be selected; clicking it adds.
+    item = QListWidgetItem(add_tile_icon(icon_size), text)
+    item.setData(ROLE_ID, ADD_ID)
+    item.setFlags(Qt.ItemFlag.ItemIsEnabled)
+    item.setForeground(QColor(theme.current().add))
+    item.setToolTip(tip)
+    return item
+
+
+def is_add_tile(item: Optional[QListWidgetItem]) -> bool:
+    return item is not None and item.data(ROLE_ID) == ADD_ID
+
+
+class TileGrid(QListWidget):
+    # Thumbnail grid. It can end with a "+" tile that does the page's main
+    # "add" action (import clips, import boards, new scene).
+    opened = Signal(object)   # an item (not the "+") was double-clicked / Enter
+    addClicked = Signal()     # the "+" tile was clicked
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -163,6 +205,47 @@ class ClipGrid(QListWidget):
         self.setUniformItemSizes(True)
         self.setTextElideMode(Qt.TextElideMode.ElideMiddle)
         self.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
+        self._add: Optional[tuple[str, str]] = None
+        self.itemActivated.connect(lambda item: None if is_add_tile(item) else self.opened.emit(item))
+        self.itemClicked.connect(lambda item: is_add_tile(item) and self.addClicked.emit())
+
+    def set_add_tile(self, text: Optional[str], tip: str = ""):
+        # Show a "+" tile labelled `text` at the end (None: no tile).
+        self._add = (text, tip) if text else None
+        self._place_add_tile()
+
+    def _place_add_tile(self):
+        for i in range(self.count() - 1, -1, -1):
+            if is_add_tile(self.item(i)):
+                self.takeItem(i)
+        if self._add is not None:
+            self.addItem(add_tile_item(self.iconSize(), *self._add))
+
+    def itemAt(self, pos):
+        # Right-click menus treat the "+" tile as empty space.
+        item = super().itemAt(pos)
+        return None if is_add_tile(item) else item
+
+    def real_items(self) -> list[QListWidgetItem]:
+        return [self.item(i) for i in range(self.count()) if not is_add_tile(self.item(i))]
+
+    def _selected(self) -> list[QListWidgetItem]:
+        # In grid order, not click order.
+        return [it for it in self.real_items() if it.isSelected() and not it.isHidden()]
+
+    def _filter_by(self, text: str, name_of: Callable[[QListWidgetItem], str]):
+        text = text.casefold().strip()
+        for item in self.real_items():
+            item.setHidden(bool(text) and text not in name_of(item).casefold())
+
+
+# --- clip grid --------------------------------------------------------------
+
+class ClipGrid(TileGrid):
+    # Thumbnail grid of clips. Used on the start screen and in "Add from library".
+
+    def __init__(self, parent=None):
+        super().__init__(parent)
         self._clips: dict[str, ClipInfo] = {}
 
     def set_clips(self, clips: list[ClipInfo]):
@@ -187,39 +270,26 @@ class ClipGrid(QListWidget):
             self.addItem(item)
             if c.id in keep:
                 item.setSelected(True)
+        self._place_add_tile()
 
     def clip_for(self, item: QListWidgetItem) -> ClipInfo:
         return self._clips[item.data(ROLE_ID)]
 
     def selected_clips(self) -> list[ClipInfo]:
-        # In grid order, not click order.
-        return [self.clip_for(self.item(i)) for i in range(self.count())
-                if self.item(i).isSelected() and not self.item(i).isHidden()]
+        return [self.clip_for(it) for it in self._selected()]
 
     def selected_items(self) -> list:
         return self.selected_clips()
 
     def filter(self, text: str):
-        text = text.casefold().strip()
-        for i in range(self.count()):
-            item = self.item(i)
-            item.setHidden(bool(text) and text not in self.clip_for(item).name.casefold())
+        self._filter_by(text, lambda item: self.clip_for(item).name)
 
 
-class BoardGrid(QListWidget):
+class BoardGrid(TileGrid):
     # Thumbnail grid of boards (pictures and diagrams).
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.setViewMode(QListView.ViewMode.IconMode)
-        self.setIconSize(THUMB_SIZE)
-        self.setGridSize(GRID_SIZE)
-        self.setResizeMode(QListView.ResizeMode.Adjust)
-        self.setMovement(QListView.Movement.Static)
-        self.setWordWrap(True)
-        self.setUniformItemSizes(True)
-        self.setTextElideMode(Qt.TextElideMode.ElideMiddle)
-        self.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self._boards: dict[str, BoardInfo] = {}
 
     def set_boards(self, boards: list[BoardInfo]):
@@ -235,22 +305,19 @@ class BoardGrid(QListWidget):
             self.addItem(item)
             if b.id in keep:
                 item.setSelected(True)
+        self._place_add_tile()
 
     def board_for(self, item: QListWidgetItem) -> BoardInfo:
         return self._boards[item.data(ROLE_ID)]
 
     def selected_boards(self) -> list[BoardInfo]:
-        return [self.board_for(self.item(i)) for i in range(self.count())
-                if self.item(i).isSelected() and not self.item(i).isHidden()]
+        return [self.board_for(it) for it in self._selected()]
 
     def selected_items(self) -> list:
         return self.selected_boards()
 
     def filter(self, text: str):
-        text = text.casefold().strip()
-        for i in range(self.count()):
-            item = self.item(i)
-            item.setHidden(bool(text) and text not in self.board_for(item).name.casefold())
+        self._filter_by(text, lambda item: self.board_for(item).name)
 
 
 def _menu_action(menu: QMenu, text: str, slot: Callable[[], object], enabled: bool = True):
@@ -265,20 +332,11 @@ def _menu_action(menu: QMenu, text: str, slot: Callable[[], object], enabled: bo
 SCENES_TAB, CLIPS_TAB = 0, 1
 
 
-class SceneGrid(QListWidget):
+class SceneGrid(TileGrid):
     # Thumbnail grid of a project's scenes.
 
     def __init__(self, parent=None):
         super().__init__(parent)
-        self.setViewMode(QListView.ViewMode.IconMode)
-        self.setIconSize(THUMB_SIZE)
-        self.setGridSize(GRID_SIZE)
-        self.setResizeMode(QListView.ResizeMode.Adjust)
-        self.setMovement(QListView.Movement.Static)
-        self.setWordWrap(True)
-        self.setUniformItemSizes(True)
-        self.setTextElideMode(Qt.TextElideMode.ElideMiddle)
-        self.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self._scenes: dict[str, Scene] = {}
 
     def set_scenes(self, scenes: list[Scene], clips: dict[str, ClipInfo],
@@ -295,19 +353,16 @@ class SceneGrid(QListWidget):
             self.addItem(item)
             if s.id in keep:
                 item.setSelected(True)
+        self._place_add_tile()
 
     def scene_for(self, item: QListWidgetItem) -> Scene:
         return self._scenes[item.data(ROLE_ID)]
 
     def selected_scenes(self) -> list[Scene]:
-        return [self.scene_for(self.item(i)) for i in range(self.count())
-                if self.item(i).isSelected() and not self.item(i).isHidden()]
+        return [self.scene_for(it) for it in self._selected()]
 
     def filter(self, text: str):
-        text = text.casefold().strip()
-        for i in range(self.count()):
-            item = self.item(i)
-            item.setHidden(bool(text) and text not in self.scene_for(item).name.casefold())
+        self._filter_by(text, lambda item: self.scene_for(item).name)
 
 
 class LibraryScreen(QWidget):
@@ -394,50 +449,44 @@ class LibraryScreen(QWidget):
         self.scene_grid = SceneGrid()
         self.scene_grid.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.scene_grid.customContextMenuRequested.connect(self._scene_menu)
-        self.scene_grid.itemActivated.connect(
+        self.scene_grid.opened.connect(
             lambda item: self.openScene.emit(self._entry, self.scene_grid.scene_for(item).id))
+        self.scene_grid.addClicked.connect(self._new_scene_clicked)
         self.scene_grid.itemSelectionChanged.connect(self._update_buttons)
-        self.scenes_empty = _empty_label(
-            "No scenes yet.\n\nA scene shows up to 4 clips side by side.\n"
-            "Click New scene to start one.")
-        self.scene_pages = QStackedWidget()
-        self.scene_pages.addWidget(self.scene_grid)
-        self.scene_pages.addWidget(self.scenes_empty)
 
         # Clips tab
         self.grid = ClipGrid()
         self.grid.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.grid.customContextMenuRequested.connect(self._grid_menu)
-        self.grid.itemActivated.connect(lambda item: self.openClip.emit(self.grid.clip_for(item)))
+        self.grid.opened.connect(lambda item: self.openClip.emit(self.grid.clip_for(item)))
+        self.grid.addClicked.connect(lambda: self.importRequested.emit())
         self.grid.itemSelectionChanged.connect(self._update_buttons)
-        self.empty = _empty_label("")
-        self.pages = QStackedWidget()
-        self.pages.addWidget(self.grid)
-        self.pages.addWidget(self.empty)
 
         self.tabs = QTabWidget()
-        self.tabs.addTab(self.scene_pages, "Scenes")
-        self.tabs.addTab(self.pages, "Clips")
+        self.tabs.addTab(self.scene_grid, "Scenes")
+        self.tabs.addTab(self.grid, "Clips")
         self.tabs.currentChanged.connect(lambda _i: self._tab_changed())
 
         # Boards (shown instead of the tabs when "Boards" is chosen)
         self.board_grid = BoardGrid()
         self.board_grid.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.board_grid.customContextMenuRequested.connect(self._board_menu)
-        self.board_grid.itemActivated.connect(
-            lambda item: self.openBoard.emit(self.board_grid.board_for(item)))
+        self.board_grid.opened.connect(lambda item: self.openBoard.emit(self.board_grid.board_for(item)))
+        self.board_grid.addClicked.connect(lambda: self.importBoardsRequested.emit())
         self.board_grid.itemSelectionChanged.connect(self._update_buttons)
-        self.boards_empty = _empty_label(
-            "No boards yet.\n\nBoards are pictures or diagrams — a course map, a start-line "
-            "plan, a rules diagram — that you can put in a scene and draw on.\n\n"
-            "Click Import boards…, or drag picture files onto the window.")
-        self.board_pages = QStackedWidget()
-        self.board_pages.addWidget(self.board_grid)
-        self.board_pages.addWidget(self.boards_empty)
+        self.board_grid.set_add_tile(
+            "Import boards…",
+            "Boards are pictures or diagrams — a course map, a start-line plan, a rules\n"
+            "diagram — that you can put in a scene and draw on.\n"
+            "You can also drag picture files onto the window.")
+        # In a tab widget like the clips (tab bar hidden), so both pages look the same.
+        self.board_tabs = QTabWidget()
+        self.board_tabs.addTab(self.board_grid, "Boards")
+        self.board_tabs.tabBar().setVisible(False)
 
         self.body = QStackedWidget()
         self.body.addWidget(self.tabs)
-        self.body.addWidget(self.board_pages)
+        self.body.addWidget(self.board_tabs)
 
         # Shown above the tabs for an unloaded project.
         self.unloaded_bar = QWidget()
@@ -610,29 +659,29 @@ class LibraryScreen(QWidget):
         by_id = {c.id: c for c in self._all}
         boards_by_id = {b.id: b for b in self._boards}
         boards = self.on_boards()
-        self.body.setCurrentWidget(self.board_pages if boards else self.tabs)
+        self.body.setCurrentWidget(self.board_tabs if boards else self.tabs)
         if boards:
             shown = list(reversed(self._boards))  # newest first
             self.board_grid.set_boards(shown)
-            self.board_pages.setCurrentWidget(self.board_grid if shown else self.boards_empty)
             self.footer.setText(f"{plural(len(shown), 'board')} · "
                                 f"{format_bytes(self.boards.total_size(shown))}")
         if project:
             clips = [by_id[cid] for cid in project.clip_ids if cid in by_id]
+            self.scene_grid.set_add_tile("New scene", "A scene shows up to 4 clips side by side")
             self.scene_grid.set_scenes(project.scenes, by_id, boards_by_id)
-            self.scene_pages.setCurrentWidget(self.scene_grid if project.scenes else self.scenes_empty)
-            self.empty.setText(
-                "This project has no clips yet.\n\n"
-                "Drag videos onto the window, click Import clips…, "
-                "or Add from library… to use clips you've already imported.")
+            self.grid.set_add_tile(
+                "Import clips…",
+                f"Import videos into “{project.name}”. You can also drag videos onto the "
+                "window,\nor use Add from library… for clips you've already imported.")
             self.footer.setText(
                 f"{plural(len(project.scenes), 'scene')} · {plural(len(clips), 'clip')} · "
                 f"{format_bytes(self.library.total_size(clips))}"
                 + (" · unloaded" if project.unloaded else ""))
         else:
             clips = list(reversed(self._all))  # newest first
+            self.scene_grid.set_add_tile(None)
             self.scene_grid.set_scenes([], by_id)
-            self.empty.setText("No clips yet.\n\nDrag videos onto the window, or click Import clips…")
+            self.grid.set_add_tile("Import clips…", "You can also drag videos onto the window")
             if not boards:
                 self.footer.setText(
                     f"{plural(len(clips), 'clip')} · {format_bytes(self.library.total_size(clips))}")
@@ -654,7 +703,6 @@ class LibraryScreen(QWidget):
         self.tabs.tabBar().setVisible(project is not None)
         self.title.setText(self.entry_title())
         self.grid.set_clips(clips)
-        self.pages.setCurrentWidget(self.grid if clips else self.empty)
         self._filter(self.search.text())
         self._update_buttons()
         self.entryChanged.emit()
@@ -1013,14 +1061,6 @@ class LibraryScreen(QWidget):
             menu.addSeparator()
         _menu_action(menu, "New project…", lambda: self.new_project())
         menu.exec(self.sidebar.viewport().mapToGlobal(pos))
-
-
-def _empty_label(text: str) -> QLabel:
-    label = QLabel(text)
-    label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-    label.setWordWrap(True)
-    label.setStyleSheet("color: gray; font-size: 13pt;")
-    return label
 
 
 class AddClipsDialog(QDialog):
