@@ -1,12 +1,14 @@
 # Development Roadmap
 Features currently implemented
 
-## 1.1 Release
-- [x] Blank / drawing frames for scenes
-- [x] Load / unload projects to save space without losing work - 20261109
-- [x] UI Tweaks:
-    - added undo/redo button
-    - fixed app icon not rendering correctly
+## 1.2 Release
+- [x] light / dark / system theme selection
+- [x] playback / time loop
+- [x] Background decoding of clips
+- [x] crop tool button re-location
+- [x] more natural action button locations (particularly for import windows)
+- [x] Rework shortcuts page
+- [x] tutorial page
 
 ## In Development
 - [] Mac compatability
@@ -15,16 +17,14 @@ Features currently implemented
 - [] Basic pre-import video trim tools (to help save space)
 - Tools:
     - [] Persistent video timestamps
-    - [] Time Loop: play a segment over and over again
     - [] multi-timer support, at least 1 timer per clip, rather than 1 timer per scene
     - [] additional shapes (increased default set)
     - [] tool setting tab while drawing (quickly adjust hold time, thickness, color of existing drawings)
 
 - UI tweaks:
-    - [] crop tool button re-location
-    - [] natural action button locations (particularly for import windows)
-    - [] tabbed shortcuts / tutorial page
-    - [] light / dark / system
+
+    - [] library tags / labels
+    - [] Library filters (sort by date taken, date added,)
 
 ## Moonshot goals
 - [] object / edge detection for point tracking
