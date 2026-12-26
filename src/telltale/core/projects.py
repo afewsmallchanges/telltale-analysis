@@ -1,4 +1,4 @@
-# projects.py
+# src/telltale/core/projects.py
 # Projects, scenes and clips:
 #
 #   Project  a piece of work, e.g. "Race day 3"
@@ -17,22 +17,18 @@
 
 from __future__ import annotations
 
-import json
-import shutil
 import uuid
-from dataclasses import asdict, dataclass, field, fields
+from dataclasses import dataclass, field
 from datetime import datetime
-from pathlib import Path
 from typing import Any, Iterable, Optional
 
-from . import paths
 from . import loop as loop_mod
 from . import timer as timer_mod
 from .drawings import Drawing
+from .record import Record, Store, clean_name, from_known
 
 # 1: clips only.  2: + scenes (version-1 files load fine, with no scenes).
 FORMAT_VERSION = 2
-META_FILE = "project.json"
 MAX_CLIPS_PER_SCENE = 4
 # Default (rows, columns) for each number of views
 DEFAULT_LAYOUTS = {1: (1, 1), 2: (1, 2), 3: (1, 3), 4: (2, 2)}
@@ -49,22 +45,23 @@ def _now() -> str:
 @dataclass
 class SceneSlot:
     # One view in a scene: a clip, or a board (then clip_id is "").
-    # Keep board_id last: code elsewhere passes the first fields by position.
     clip_id: str = ""
     offset: str = "0"                    # sync: seconds added to the scene clock (exact fraction)
     crop: Optional[list[float]] = None   # zoomed area [x, y, width, height] in video pixels
     drawings: list[Drawing] = field(default_factory=list)  # "Hold" drawings on this view
-    board_id: str = ""                   # set instead of clip_id for a board
+    board_id: str = field(default="", kw_only=True)        # set instead of clip_id for a board
 
     @property
     def is_board(self) -> bool:
         return bool(self.board_id) and not self.clip_id
 
+    @property
+    def item_id(self) -> str:
+        return self.clip_id or self.board_id
+
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> "SceneSlot":
-        known = {f.name for f in fields(cls)}
-        d = _repair_shifted_slot(d)
-        slot = cls(**{k: v for k, v in d.items() if k in known})
+        slot = from_known(cls, d)
         loaded = (Drawing.from_dict(x) for x in slot.drawings if isinstance(x, dict))
         slot.drawings = [x for x in loaded if x is not None]
         return slot
@@ -91,12 +88,15 @@ class Scene:
     def board_ids(self) -> list[str]:
         return [s.board_id for s in self.slots if s is not None and s.is_board]
 
+    def item_ids(self) -> list[Optional[str]]:
+        # The clip or board in each view (None: empty).
+        return [s.item_id if s else None for s in self.slots]
+
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> "Scene":
-        known = {f.name for f in fields(cls)}
-        scene = cls(**{k: v for k, v in d.items() if k in known})
+        scene = from_known(cls, d)
         slots = [SceneSlot.from_dict(s) if isinstance(s, dict) else None for s in scene.slots]
-        scene.slots = [s if (s and (s.clip_id or s.board_id)) else None for s in slots] # A view with neither a clip nor a board is an empty view.
+        scene.slots = [s if s and s.item_id else None for s in slots]
         rows, cols = int(scene.rows or 0), int(scene.cols or 0)
         views = max(1, min(MAX_CLIPS_PER_SCENE, int(scene.views)))
         if not valid_layout(rows, cols) or rows * cols != views:
@@ -112,7 +112,9 @@ class Scene:
 
 
 @dataclass
-class Project:
+class Project(Record):
+    META_FILE = "project.json"
+
     id: str
     name: str
     clip_ids: list[str] = field(default_factory=list)   # in the order added
@@ -124,63 +126,31 @@ class Project:
     # Not saved: where this project's folder is right now.
     folder: str = field(default="", compare=False)
 
-    @property
-    def path(self) -> Path:
-        return Path(self.folder)
-
     def scene(self, sid: str) -> Optional[Scene]:
         return next((s for s in self.scenes if s.id == sid), None)
 
     def all_clip_ids(self) -> list[str]:
         # The project's clips plus any in its scenes (normally the same).
-        ids = list(self.clip_ids)
-        ids += [cid for s in self.scenes for cid in s.clip_ids() if cid not in ids]
-        return list(dict.fromkeys(ids))
+        return list(dict.fromkeys(self.clip_ids + [c for s in self.scenes for c in s.clip_ids()]))
 
-    def save(self):
-        self.path.mkdir(parents=True, exist_ok=True)
-        self.version = FORMAT_VERSION
-        data = {k: v for k, v in asdict(self).items() if k != "folder"}
-        tmp = self.path / (META_FILE + ".tmp")
-        tmp.write_text(json.dumps(data, indent=2))
-        tmp.replace(self.path / META_FILE)  # never leaves a half-written file
+    def add_clips(self, clip_ids: Iterable[str]):
+        self.clip_ids = list(dict.fromkeys([*self.clip_ids, *clip_ids]))
 
-    @classmethod
-    def load(cls, folder: Path) -> Optional["Project"]:
-        try:
-            data = json.loads((Path(folder) / META_FILE).read_text())
-        except (OSError, ValueError):
-            return None
-        known = {f.name for f in fields(cls)} - {"folder"}
-        try:
-            project = cls(**{k: v for k, v in data.items() if k in known})
-            project.scenes = [Scene.from_dict(s) for s in project.scenes]
-        except (TypeError, ValueError, AttributeError):
-            return None
-        if project.version > FORMAT_VERSION:
-            return None  # made by a newer version of the app: leave it alone
-        project.folder = str(Path(folder))
-        return project
+    def check(self):
+        if self.version > FORMAT_VERSION:
+            raise ValueError("made by a newer version of the app: leave it alone")
+        self.version = FORMAT_VERSION  # what it's saved as from now on
+        self.scenes = [Scene.from_dict(s) for s in self.scenes]
 
 
-class ProjectStore:
-    def __init__(self, root: Optional[Path] = None):
-        self.root = Path(root) if root else paths.projects_dir()
-        self.root.mkdir(parents=True, exist_ok=True)
+class ProjectStore(Store):
+    FOLDER = "projects"
+    RECORD = Project
 
     # --- reading ------------------------------------------------------------
     def all(self) -> list[Project]:
         # Every project, sorted by name.
-        found = []
-        for folder in self.root.iterdir():
-            if folder.is_dir():
-                p = Project.load(folder)
-                if p:
-                    found.append(p)
-        return sorted(found, key=lambda p: (p.name.casefold(), p.created_at))
-
-    def get(self, pid: str) -> Optional[Project]:
-        return Project.load(self.root / pid)
+        return sorted(self.load_all(), key=lambda p: (p.name.casefold(), p.created_at))
 
     def get_scene(self, pid: str, sid: str) -> Optional[Scene]:
         p = self.get(pid)
@@ -203,20 +173,21 @@ class ProjectStore:
 
     # --- projects -----------------------------------------------------------
     def create(self, name: str, clip_ids: Iterable[str] = ()) -> Project:
-        name = _clean_name(name)
+        name = clean_name(name)
         pid = uuid.uuid4().hex[:12]
         now = _now()
         p = Project(id=pid, name=name, clip_ids=list(dict.fromkeys(clip_ids)),
                     created_at=now, modified_at=now, folder=str(self.root / pid))
+        p.path.mkdir()
         p.save()
         return p
 
     def rename(self, pid: str, name: str) -> Project:
-        return self._change(pid, lambda p: setattr(p, "name", _clean_name(name)))
+        return self._change(pid, lambda p: setattr(p, "name", clean_name(name)))
 
     def delete(self, pid: str):
         # Removes the project only; its clips stay in the library.
-        shutil.rmtree(self.root / pid, ignore_errors=True)
+        self.remove(pid)
 
     def set_unloaded(self, pid: str, unloaded: bool) -> Project:
         return self._change(pid, lambda p: setattr(p, "unloaded", bool(unloaded)))
@@ -227,11 +198,7 @@ class ProjectStore:
 
     # --- the project's clips ------------------------------------------------
     def add_clips(self, pid: str, clip_ids: Iterable[str]) -> Project:
-        def add(p: Project):
-            for cid in clip_ids:
-                if cid not in p.clip_ids:
-                    p.clip_ids.append(cid)
-        return self._change(pid, add)
+        return self._change(pid, lambda p: p.add_clips(clip_ids))
 
     def remove_clips(self, pid: str, clip_ids: Iterable[str]) -> Project:
         # Also takes them out of the project's scenes (their views become empty).
@@ -263,17 +230,14 @@ class ProjectStore:
         # New scene, named "Scene N" unless a name is given. Its clips are
         # added to the project too.
         ids = list(dict.fromkeys(clip_ids))[:MAX_CLIPS_PER_SCENE]
-        made: list[Scene] = []
 
         def add(p: Project):
-            for cid in ids:
-                if cid not in p.clip_ids:
-                    p.clip_ids.append(cid)
+            p.add_clips(ids)
             now = _now()
             rows, cols = DEFAULT_LAYOUTS[max(1, len(ids))]
-            scene = Scene(
+            p.scenes.append(Scene(
                 id=uuid.uuid4().hex[:12],
-                name=_clean_name(name) if name else _unique(
+                name=clean_name(name) if name else _unique(
                     "Scene", {s.name.casefold() for s in p.scenes}, start_with_number=True),
                 views=rows * cols,
                 rows=rows,
@@ -281,11 +245,8 @@ class ProjectStore:
                 slots=[SceneSlot(cid) for cid in ids] or [None],
                 created_at=now,
                 modified_at=now,
-            )
-            p.scenes.append(scene)
-            made.append(scene)
-        self._change(pid, add)
-        return made[0]
+            ))
+        return self._change(pid, add).scenes[-1]
 
     def save_scene(self, pid: str, scene: Scene) -> Project:
         # Store the scene's current state (clips, sync, zoom, position).
@@ -294,9 +255,7 @@ class ProjectStore:
                 if s.id == scene.id:
                     scene.modified_at = _now()
                     p.scenes[i] = scene
-                    for cid in scene.clip_ids():
-                        if cid not in p.clip_ids:
-                            p.clip_ids.append(cid)
+                    p.add_clips(scene.clip_ids())
                     return
             raise KeyError(f"No scene with id {scene.id}")
         return self._change(pid, put)
@@ -306,7 +265,7 @@ class ProjectStore:
             s = p.scene(sid)
             if s is None:
                 raise KeyError(f"No scene with id {sid}")
-            s.name = _clean_name(name)
+            s.name = clean_name(name)
         return self._change(pid, rename)
 
     def delete_scene(self, pid: str, sid: str) -> Project:
@@ -323,19 +282,6 @@ class ProjectStore:
         p.save()
         return p
 
-# further testing on how to prevent this required.
-def _repair_shifted_slot(d: dict[str, Any]) -> dict[str, Any]:
-    # A build where board_id came second in SceneSlot saved clip views with
-    # every field moved along one: the sync offset in board_id, the zoom in
-    # offset and the drawings in crop. A real slot never has both a clip and
-    # a board, so that's how they're recognised and put back.
-    if d.get("clip_id") and d.get("board_id") and not isinstance(d.get("offset"), str):
-        crop = d.get("crop")
-        return {"clip_id": d["clip_id"], "offset": str(d["board_id"]), "crop": d.get("offset"),
-                "drawings": crop if isinstance(crop, list) and all(
-                    isinstance(x, dict) for x in crop) else []}
-    return d
-
 
 def _unique(base: str, taken: set[str], start_with_number: bool = False) -> str:
     # "New project", "New project 2"...  or "Scene 1", "Scene 2"...
@@ -345,10 +291,3 @@ def _unique(base: str, taken: set[str], start_with_number: bool = False) -> str:
     while f"{base} {n}".casefold() in taken:
         n += 1
     return f"{base} {n}"
-
-
-def _clean_name(name: str) -> str:
-    name = " ".join(name.split())  # trim, and no line breaks or double spaces
-    if not name:
-        raise ValueError("A name can't be empty.")
-    return name[:120]

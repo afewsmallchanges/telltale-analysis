@@ -1,11 +1,11 @@
-# wheel.py
+# src/telltale/ui/wheel.py
 # Turning mouse-wheel / touchpad scrolling into frame steps, and the
 # timeline slider that uses it.
 
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Callable, Optional
+from typing import Optional
 
 from PySide6.QtCore import QPointF, QRectF, Qt, Signal
 from PySide6.QtGui import QColor, QPainter, QPen, QPolygonF, QWheelEvent
@@ -14,6 +14,7 @@ from PySide6.QtWidgets import QSlider
 from .. import settings
 from . import theme
 
+MAIN_BAR_COLOUR = "#7a2cf0"
 NOTCH = 120  # Qt reports one mouse-wheel click as 120 units (fixed by Qt)
 
 
@@ -45,25 +46,6 @@ class WheelStepper:
         return whole
 
 
-def slider_style(colour: str, thick: bool = False) -> str:
-    # Coloured progress bar look: filled in `colour` up to the handle, in
-    # the current colour scheme (TimelineSlider.set_colour keeps it current).
-    t = theme.current()
-    groove = 10 if thick else 6
-    handle = 22 if thick else 14
-    margin = (handle - groove) // 2
-    return f"""
-        QSlider::groove:horizontal {{
-            height: {groove}px; background: {t.groove}; border-radius: {groove // 2}px; }}
-        QSlider::sub-page:horizontal {{
-            background: {colour}; border-radius: {groove // 2}px; }}
-        QSlider::handle:horizontal {{
-            background: {t.handle}; border: 1px solid {t.handle_border};
-            width: {handle}px; margin: -{margin}px 0; border-radius: {handle // 2}px; }}
-        QSlider::sub-page:horizontal:disabled {{ background: {t.groove_disabled}; }}
-    """
-
-
 MARKER_FILL = QColor("#ff6a00")    # the timer's zero flag (orange)
 MARKER_EDGE = QColor("#b34700")
 FLAG_W, FLAG_H = 14, 14   # a marker's tab, above the bar
@@ -84,44 +66,40 @@ class TimelineSlider(QSlider):
     # Can show draggable markers (the timer's zero, the loop's start and end)
     # and a shaded band (the loop).
     #
-    # It paints itself, bottom to top: the grey bar, the band, the markers,
-    # then the coloured part up to the playhead and the playhead, so the
-    # markers show over the part still to play but never hide the playhead.
-    # The style sheet still sets the handle's size, which Qt uses for
-    # clicking and dragging it.
+    # It handles the mouse and paints itself, bottom to top: the grey bar, the
+    # band, the markers, then the coloured part up to the playhead and the
+    # playhead, so the markers show over the part still to play but never hide
+    # the playhead.
 
+    stepRequested = Signal(int)        # scrolled over it
     markerMoved = Signal(str, int)     # marker key, new position
 
-    def __init__(self, on_steps: Callable[[int], None], colour: Optional[str] = None,
-                 thick: bool = False, parent=None):
+    def __init__(self, tip: str, thick: bool = False, parent=None):
         super().__init__(Qt.Orientation.Horizontal, parent)
-        self._on_steps = on_steps
         self._wheel = WheelStepper()
-        self._groove_px = 10 if thick else 6    # matches slider_style
-        self._handle_px = 22 if thick else 14
+        self._groove_px, self._handle_px = (10, 22) if thick else (6, 14)
+        self.colour = MAIN_BAR_COLOUR
         self.markers: dict[str, Marker] = {}
         self.band: Optional[tuple[int, int, QColor]] = None
-        self._bar_tip = ""
-        self._dragging: Optional[str] = None
-        self._colour: Optional[str] = None
-        self._thick = thick
+        self._bar_tip = tip
+        self._dragging: Optional[str] = None    # key of the marker being dragged
+        self.setToolTip(tip)
         self.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        self.setTracking(True)
         self.setMouseTracking(True)
-        theme.on_change(self, lambda _t: self._restyle())
-        if colour:
-            self.set_colour(colour)
-        if thick:
-            self.setMinimumHeight(FLAG_H + 30)  # room for marker tabs above the bar
+        # Room for the playhead and, on the thick bar, marker tabs above it
+        self.setMinimumHeight(FLAG_H + 30 if thick else self._handle_px + 4)
 
     def set_colour(self, colour: str):
-        # The bar's fill colour (it keeps up with the colour scheme).
-        self._colour = colour
-        self._restyle()
+        self.colour = colour
+        self.update()
 
-    def _restyle(self):
-        if self._colour:
-            self.setStyleSheet(slider_style(self._colour, self._thick))
+    def show_value(self, lo: int, hi: int, value: int):
+        # Set the range and position without valueChanged, which is kept for
+        # moves made with the mouse.
+        self.blockSignals(True)
+        self.setRange(lo, hi)
+        self.setValue(value)
+        self.blockSignals(False)
 
     # --- value <-> position ---------------------------------------------------
     def x_for(self, value: int) -> float:
@@ -176,21 +154,15 @@ class TimelineSlider(QSlider):
     def wheelEvent(self, event: QWheelEvent):
         n = self._wheel.steps(event)
         if n:
-            self._on_steps(n)
+            self.stepRequested.emit(n)
         event.accept()
 
     def mousePressEvent(self, event):
-        x, y = event.position().x(), event.position().y()
         if event.button() == Qt.MouseButton.LeftButton:
-            key = self._marker_at(x, y)
-            if key is not None:
-                self._dragging = key
-                event.accept()
-                return
-            # Jump straight to the clicked point instead of paging.
-            if self.maximum() > self.minimum():
+            x, y = event.position().x(), event.position().y()
+            self._dragging = self._marker_at(x, y)
+            if self._dragging is None:
                 self.setValue(self.value_at(x))
-        super().mousePressEvent(event)
 
     def mouseMoveEvent(self, event):
         x, y = event.position().x(), event.position().y()
@@ -199,27 +171,17 @@ class TimelineSlider(QSlider):
             v = self.value_at(x)
             if m is not None and v != m.value:
                 self.markerMoved.emit(self._dragging, v)  # the owner moves it (it may limit it)
-            event.accept()
-            return
-        key = self._marker_at(x, y)
-        tip = self.markers[key].tip if key is not None else self._bar_tip
-        if tip != self.toolTip():
-            self.setToolTip(tip)
-        super().mouseMoveEvent(event)
+        elif event.buttons() & Qt.MouseButton.LeftButton:
+            self.setValue(self.value_at(x))
+        else:
+            key = self._marker_at(x, y)
+            self.setToolTip(self.markers[key].tip if key is not None else self._bar_tip)
 
-    def mouseReleaseEvent(self, event):
-        if self._dragging is not None:
-            self._dragging = None
-            event.accept()
-            return
-        super().mouseReleaseEvent(event)
-
-    def set_bar_tip(self, text: str):
-        self._bar_tip = text
-        self.setToolTip(text)
+    def mouseReleaseEvent(self, _event):
+        self._dragging = None
 
     # --- drawing --------------------------------------------------------------
-    def paintEvent(self, event):
+    def paintEvent(self, _event):
         t = theme.current()
         g = self._groove_px
         cy = self.height() / 2
@@ -257,7 +219,7 @@ class TimelineSlider(QSlider):
 
         # 3. The part already played, in the bar's colour, over the markers
         x = self.x_for(self.value())
-        fill = QColor(self._colour or t.accent) if self.isEnabled() else QColor(t.groove_disabled)
+        fill = QColor(self.colour) if self.isEnabled() else QColor(t.groove_disabled)
         p.setBrush(fill)
         p.drawRoundedRect(QRectF(0, bar.top(), max(g, x), g), g / 2, g / 2)
 

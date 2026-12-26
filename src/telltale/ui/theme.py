@@ -1,4 +1,4 @@
-# theme.py
+# src/telltale/ui/theme.py
 # Colour schemes: Light, Dark, or System (follows the computer's setting,
 # and changes along with it). Chosen in File → Settings → Appearance or
 # View → Colour scheme, and applied straight away without a restart.
@@ -15,12 +15,11 @@
 
 from __future__ import annotations
 
-import re
 from dataclasses import dataclass
 from typing import Callable, Optional
 
 from PySide6.QtCore import Qt
-from PySide6.QtGui import QColor, QPalette
+from PySide6.QtGui import QColor, QFont, QPalette
 from PySide6.QtWidgets import QApplication, QWidget
 
 from .. import settings
@@ -65,13 +64,6 @@ class Theme:
     picker_free: str     # layout picker cells
     picker_blocked: str
 
-    @property
-    def is_dark(self) -> bool:
-        return self.name == "dark"
-
-    def qcolor(self, field: str) -> QColor:
-        return QColor(getattr(self, field))
-
 
 DARK = Theme(
     name="dark",
@@ -100,7 +92,6 @@ LIGHT = Theme(
 )
 
 _current: Theme = DARK
-_hooked_system = False
 _applying = False
 
 
@@ -113,38 +104,34 @@ def mode() -> str:
     return m if m in MODES else "system"
 
 
-def system_is_dark() -> bool:
-    # The computer's own setting; dark if it can't be told (the app's
-    # original look). Qt 6.5+ knows it on Windows, macOS, KDE and GNOME.
-    app = QApplication.instance()
-    hints = app.styleHints() if app else None
-    scheme = getattr(hints, "colorScheme", lambda: None)()
-    if scheme == Qt.ColorScheme.Light:
-        return False
-    return True
+def start(app: QApplication):
+    # Call once, before making any widgets.
+    app.setStyle("Fusion")
+    # When the computer switches light / dark, follow it in System mode.
+    app.styleHints().colorSchemeChanged.connect(lambda *_: mode() == "system" and apply())
+    apply()
 
 
-def resolve(m: Optional[str] = None) -> Theme:
-    m = m or mode()
+def resolve(m: str) -> Theme:
     if m == "system":
-        return DARK if system_is_dark() else LIGHT
-    return LIGHT if m == "light" else DARK
+        # Dark if it can't be told (the app's original look).
+        light = QApplication.instance().styleHints().colorScheme() == Qt.ColorScheme.Light
+    else:
+        light = m == "light"
+    return LIGHT if light else DARK
 
 
 def apply(m: Optional[str] = None):
     # Use colour scheme `m` (default: the saved setting) everywhere, now.
     global _current, _applying
-    app = QApplication.instance()
-    if app is None or _applying:
-        return
+    if _applying:
+        return  # _tell_qt can set off colorSchemeChanged
     _applying = True
     try:
         m = m or mode()
-        _follow_system(app)
+        app = QApplication.instance()
         _tell_qt(app, m)  # native parts (e.g. the Windows title bar) follow too
         _current = resolve(m)
-        if app.style().name().lower() != "fusion":  # set once: changing it re-styles everything
-            app.setStyle("Fusion")
         app.setPalette(_palette(_current))
         widgets = app.allWidgets()
         for w in widgets:
@@ -152,12 +139,11 @@ def apply(m: Optional[str] = None):
                 hook(_current)
         for w in widgets:
             # A widget with a style sheet keeps the palette it had when the
-            # sheet was applied, so it would stay in the old scheme (e.g. the
-            # Timer button). Re-applying the sheet, changed by a marker
-            # comment naming the scheme, makes Qt style it afresh.
+            # sheet was applied (e.g. the Timer button): apply it afresh.
             sheet = w.styleSheet()
             if sheet:
-                w.setStyleSheet(_marked(sheet, _current.name))
+                w.setStyleSheet("")
+                w.setStyleSheet(sheet)
             w.update()
     finally:
         _applying = False
@@ -189,13 +175,16 @@ def styled(widget: QWidget, make: Callable[[Theme], str]):
     on_change(widget, lambda t: widget.setStyleSheet(make(t)))
 
 
+def mono_font(size: int = 0, bold: bool = False) -> QFont:
+    f = QFont("monospace")
+    f.setStyleHint(QFont.StyleHint.Monospace)
+    if size:
+        f.setPointSize(size)
+    f.setBold(bold)
+    return f
+
+
 # --- details ------------------------------------------------------------------
-_MARK = re.compile(r"\s*/\* scheme: \w+ \*/\s*$")
-
-
-def _marked(sheet: str, name: str) -> str:
-    return f"{_MARK.sub('', sheet)}\n/* scheme: {name} */"
-
 def _palette(t: Theme) -> QPalette:
     R, G = QPalette.ColorRole, QPalette.ColorGroup
     pal = QPalette()
@@ -215,18 +204,6 @@ def _palette(t: Theme) -> QPalette:
     for role in (R.Text, R.ButtonText, R.WindowText):
         pal.setColor(G.Disabled, role, QColor(t.disabled))
     return pal
-
-
-def _follow_system(app: QApplication):
-    # Once: when the computer switches light/dark, follow it in System mode.
-    global _hooked_system
-    if _hooked_system:
-        return
-    hints = app.styleHints()
-    signal = getattr(hints, "colorSchemeChanged", None)
-    if signal is not None:
-        signal.connect(lambda *_: mode() == "system" and apply())
-    _hooked_system = True
 
 
 def _tell_qt(app: QApplication, m: str):

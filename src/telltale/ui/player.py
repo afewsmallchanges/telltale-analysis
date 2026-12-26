@@ -1,4 +1,4 @@
-# player.py
+# src/telltale/ui/player.py
 # The player screen:
 #
 #   +---------+---------------------------+--------------+
@@ -15,10 +15,10 @@
 from __future__ import annotations
 
 from fractions import Fraction
-from typing import Optional
+from typing import Iterable, Optional
 
 from PySide6.QtCore import QEvent, QSize, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QFont
+from PySide6.QtGui import QColor
 from PySide6.QtWidgets import (
     QComboBox,
     QFrame,
@@ -33,32 +33,33 @@ from PySide6.QtWidgets import (
 
 from .. import settings
 from . import theme
-from ..core.boards import BoardInfo, load_image
+from ..core.boards import BoardInfo
 from ..core.clip import ClipInfo
 from ..core.frames import FrameSource
 from ..core.projects import DEFAULT_LAYOUTS, Scene, SceneSlot, valid_layout
 from ..core import loop as loop_mod
 from ..core import timer as timer_mod
 from ..core.sync import SyncGroup
+from .dialogs import menu_action
 from .icons import ICON_PX, icon, set_icon
 from .layout_picker import LayoutPicker
 from .side_panels import PANEL_WIDTH, ScenesPanel, ToolsPanel
-from .video_pane import VideoPane
+from .video_pane import VideoPane, video_button
 from .wheel import TimelineSlider
 
 MAX_VIEWS = 4
-MAIN_BAR_COLOUR = "#7a2cf0"
 LOOP_FILL = QColor("#14b8c4")      # loop start / end tabs (teal: not the timer's orange)
 LOOP_EDGE = QColor("#0b7680")
 LOOP_BAND = QColor(20, 184, 196, 90)   # the looped stretch, shaded on the timeline
 SPEEDS = [("1×", 1.0), ("½×", 0.5), ("¼×", 0.25), ("⅒×", 0.1)]
+SAVE_DELAY_MS = 800    # scene changes are saved this long after the last change
+# Frames to decode in the background, counted from the one on screen
+PREFETCH_PLAYING = (1, 2, 3, 4)
+PREFETCH_PAUSED = (1, -1, 2, -2)    # either side, for stepping
+
+
 def box_style(t: theme.Theme) -> str:
     return f"QFrame#box {{ border: 1px solid {t.border}; border-radius: 5px; }}"
-
-
-SAVE_DELAY_MS = 800  # scene changes are saved this long after the last change
-PREFETCH_PLAYING = 4   # frames decoded ahead of the playhead while playing
-PREFETCH_STEPPING = 2  # frames decoded either side when paused (for stepping)
 
 
 class PlayerScreen(QWidget):
@@ -73,11 +74,9 @@ class PlayerScreen(QWidget):
         self.setFocusPolicy(Qt.FocusPolicy.StrongFocus)
         self.sync = SyncGroup(MAX_VIEWS)
         self.rows, self.cols = 1, 1     # layout of the views
-        self.views_shown = 1            # = rows × cols
         self.active = 0
         self.speed = 1.0
         self._jog_last: Optional[tuple[int, int]] = None   # (lead view, its position) last shown
-        self._from_jog = False
         # Timer: mode ("dn" / "up" / "du") and its zero on the scene clock
         self.timer_mode: Optional[str] = None
         self.timer_zero = Fraction(0)
@@ -90,20 +89,18 @@ class PlayerScreen(QWidget):
 
         # Saving: a scene is saved shortly after it stops changing.
         self.saving = False            # True while a scene (not a quick view) is open
-        self._loading = False
         self.save_timer = QTimer(self)
         self.save_timer.setSingleShot(True)
         self.save_timer.timeout.connect(lambda: self.saveRequested.emit())
 
         # --- side panels ----------------------------------------------------
         self.tools = ToolsPanel()
-        self.tools.jog.stepRequested.connect(self._jog_step)
+        self.tools.jog.stepRequested.connect(self.step)
         self.tools.jog.pressed.connect(self.pause)
         self.tools.toolChanged.connect(self._tool_changed)
         self.tools.modeChanged.connect(lambda m: settings.set_ui_value("draw/mode", m))
         self.tools.colourChanged.connect(self._colour_changed)
         self.tools.styleChanged.connect(self._style_changed)
-        
         self.tools.undoRequested.connect(self.undo_drawing)
         self.tools.redoRequested.connect(self.redo_drawing)
         # Undo for drawings: each entry holds how the affected views' drawings
@@ -111,9 +108,8 @@ class PlayerScreen(QWidget):
         # Undoing moves an entry to _redo (holding how they looked before the
         # undo); any new change clears _redo.
         self._undo: list[list[tuple[VideoPane, object]]] = []
-        self._redo: list[list[tuple[VideoPane, object]]] = []        
+        self._redo: list[list[tuple[VideoPane, object]]] = []
         self.scenes_panel = ScenesPanel()
-
 
         # --- video area -----------------------------------------------------
         self.video_area = QWidget()
@@ -121,84 +117,58 @@ class PlayerScreen(QWidget):
         self.grid.setContentsMargins(0, 0, 0, 0)
         self.grid.setSpacing(6)
         self.panes: list[VideoPane] = []
-        for i in range(MAX_VIEWS):
-            pane = VideoPane(i)
+        for _ in range(MAX_VIEWS):
+            pane = VideoPane()
+            view = pane.view
             # Panes can change position when one is closed, so look them up.
             pane.activated.connect(lambda p=pane: self.set_active(self.panes.index(p)))
             pane.addRequested.connect(lambda p=pane: self._add_clicked(self.panes.index(p)))
-            pane.closeRequested.connect(lambda p=pane: self.close_view(self.panes.index(p)))
-            pane.removeClipRequested.connect(lambda p=pane: self.remove_clip(self.panes.index(p)))
-            pane.cropRequested.connect(lambda p=pane: self._crop_clicked(p))
-            pane.view.clearRequested.connect(lambda p=pane: self.clear_view_drawings(p))
-            pane.view.contextRequested.connect(lambda pos, p=pane: self._view_menu(p, pos))
-            pane.view.selectionChanged.connect(lambda p=pane: self._selection_changed(p))
-           # commented for undo/redo testing
-           # pane.view.editStarted.connect(lambda p=pane: self._push_undo([p]))
-            pane.view.editStarted.connect(lambda p=pane: self._push_undo([p], keep_redo=True))
-            pane.view.editFinished.connect(lambda moved, p=pane: self._edit_finished(p, moved))
-            pane.stepRequested.connect(self.step)
-            pane.syncScrubbed.connect(lambda f, p=pane: self.scrub_view(self.panes.index(p), f))
-            pane.syncStepped.connect(lambda n, p=pane: self.nudge_view(self.panes.index(p), n))
-            pane.view.cropChanged.connect(self._crop_changed)
-            pane.view.drawingStarted.connect(self.pause)
-            pane.view.drawingFinished.connect(lambda d, p=pane: self._drawing_finished(p, d))
+            pane.closeClicked.connect(lambda p=pane: self._close_clicked(self.panes.index(p)))
+            pane.sync_bar.valueChanged.connect(lambda f, p=pane: self.scrub_view(self.panes.index(p), f))
+            pane.sync_bar.stepRequested.connect(lambda n, p=pane: self.nudge_view(self.panes.index(p), n))
+            view.stepRequested.connect(self.step)
+            view.cropClicked.connect(lambda p=pane: self._crop_clicked(p))
+            view.cropChanged.connect(self._changed)
+            view.clearRequested.connect(lambda p=pane: self.clear_view_drawings(p))
+            view.contextRequested.connect(lambda pos, p=pane: self._view_menu(p, pos))
+            view.selectionChanged.connect(lambda p=pane: self._selection_changed(p))
+            view.moveStarted.connect(lambda p=pane: self._push_undo([p]))
+            view.moveFinished.connect(self._changed)
+            view.drawingStarted.connect(self.pause)
+            view.drawingFinished.connect(lambda d, p=pane: self._drawing_finished(p, d))
             self.panes.append(pane)
 
-        # Crop and split buttons, floating in the video area's top-right corner
-        # Timer readout on the video (optional), top-left
+        # Timer readout on the video (optional), top left
         self.timer_badge = QLabel(self.video_area)
         self.timer_badge.setObjectName("timerBadge")
-        badge_font = QFont("monospace")
-        badge_font.setStyleHint(QFont.StyleHint.Monospace)
-        badge_font.setPointSize(18)
-        badge_font.setBold(True)
-        self.timer_badge.setFont(badge_font)
+        self.timer_badge.setFont(theme.mono_font(18, bold=True))
         self.timer_badge.setStyleSheet(
             "QLabel#timerBadge { color: white; background: rgba(0, 0, 0, 160);"
             " border-left: 4px solid #ff6a00; border-radius: 5px; padding: 3px 10px; }")
         self.timer_badge.hide()
 
-        self.overlay = QFrame(self.video_area)
-        self.overlay.setObjectName("overlay")
-        self.overlay.setStyleSheet("QFrame#overlay { background: rgba(0, 0, 0, 150); border-radius: 5px; }")
-        # (each view has its own crop button, top left of its picture)
-        self.split_btn = QToolButton()
-        set_icon(self.split_btn, "split", on_video=True)
-        self.split_btn.setToolTip("Split view: compare up to 4 clips")
-        self.split_btn.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
-        self.split_menu = QMenu(self.split_btn)
+        # Split button, top right (each view has its own crop button). The
+        # layout picker it opens is a window, so it keeps the app's scheme.
+        self.overlay, split_btn = video_button(self.video_area, "split", 18)
+        split_btn.setToolTip("Split view: compare up to 4 clips")
+        split_btn.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        self.split_menu = QMenu(split_btn)
         self.layout_picker = LayoutPicker()
         self.layout_picker.chosen.connect(self._layout_chosen)
         picker_action = QWidgetAction(self.split_menu)
         picker_action.setDefaultWidget(self.layout_picker)
         self.split_menu.addAction(picker_action)
-        self.split_btn.setMenu(self.split_menu)
-        ol = QHBoxLayout(self.overlay)
-        ol.setContentsMargins(3, 3, 3, 3)
-        ol.setSpacing(2)
-        self.split_btn.setAutoRaise(True)
-        self.split_btn.setIconSize(QSize(18, 18))
-        self.split_btn.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-        ol.addWidget(self.split_btn)
-        # On the video: dark in both colour schemes (the split pop-up keeps the app's)
-        theme.keep_dark(self.overlay, self.split_btn)
+        split_btn.setMenu(self.split_menu)
         self.video_area.installEventFilter(self)
 
         # --- transport (bottom left) ----------------------------------------
-        self.icon_play = icon("play")
-        self.icon_pause = icon("pause")
-        theme.on_change(self, lambda _t: self._restyle_icons())
-
         def button(name, tip, slot):
             b = QToolButton()
-            if name == "play":
-                b.setIcon(self.icon_play)  # play / pause: kept up to date by _restyle_icons
-            else:
-                set_icon(b, name)
+            set_icon(b, name)
             b.setToolTip(tip)
             b.setFocusPolicy(Qt.FocusPolicy.NoFocus)
             b.setAutoRaise(True)
-            b.clicked.connect(lambda _c=False: slot())
+            b.clicked.connect(lambda: slot())
             b.setIconSize(QSize(ICON_PX, ICON_PX))
             b.setFixedSize(ICON_PX + 10, ICON_PX + 10)
             return b
@@ -206,6 +176,7 @@ class PlayerScreen(QWidget):
         self.btn_start = button("first", "Start (Home)", self.to_start)
         self.btn_back = button("step_back", "Back one frame (←, scroll, jog wheel)", lambda: self.step(-1))
         self.btn_play = button("play", "Play / pause (Space)", self.toggle_play)
+        theme.on_change(self.btn_play, lambda _t: self._update_play_icon())
         self.btn_fwd = button("step_fwd", "Forward one frame (→, scroll, jog wheel)", lambda: self.step(1))
         # Loop (where "End" was; the End key still goes to the end). Click to
         # turn looping on / off; press and hold, or right-click, for the options.
@@ -215,15 +186,11 @@ class PlayerScreen(QWidget):
         self.loop_btn.setCheckable(True)
         self.loop_btn.setPopupMode(QToolButton.ToolButtonPopupMode.DelayedPopup)
         loop_menu = QMenu(self.loop_btn)
-        loop_menu.addAction("Set loop start here  (I)").triggered.connect(
-            lambda _c=False: self.set_loop_start_here())
-        loop_menu.addAction("Set loop end here  (O)").triggered.connect(
-            lambda _c=False: self.set_loop_end_here())
-        loop_menu.addAction("Loop the whole timeline").triggered.connect(
-            lambda _c=False: self.loop_everything())
+        menu_action(loop_menu, "Set loop start here  (I)", self.set_loop_start_here)
+        menu_action(loop_menu, "Set loop end here  (O)", self.set_loop_end_here)
+        menu_action(loop_menu, "Loop the whole timeline", self.loop_everything)
         loop_menu.addSeparator()
-        self.act_loop_clear = loop_menu.addAction("Clear loop")
-        self.act_loop_clear.triggered.connect(lambda _c=False: self.clear_loop())
+        self.act_loop_clear = menu_action(loop_menu, "Clear loop", self.clear_loop)
         self.loop_btn.setMenu(loop_menu)
         self.loop_btn.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
         self.loop_btn.customContextMenuRequested.connect(
@@ -243,8 +210,8 @@ class PlayerScreen(QWidget):
         tl.addStretch()
 
         # --- main timeline (bottom centre) ----------------------------------
-        self.main_bar = TimelineSlider(self.step, colour=MAIN_BAR_COLOUR, thick=True)
-        self.main_bar.set_bar_tip("Main timeline: moves every clip together")
+        self.main_bar = TimelineSlider("Main timeline: moves every clip together", thick=True)
+        self.main_bar.stepRequested.connect(self.step)
         self.main_bar.markerMoved.connect(self._marker_moved)
         self.main_bar.valueChanged.connect(self._main_bar_moved)
 
@@ -256,9 +223,7 @@ class PlayerScreen(QWidget):
         self.speed_box.currentIndexChanged.connect(self._speed_changed)
 
         self.readout = QLabel("—")
-        mono = QFont("monospace")
-        mono.setStyleHint(QFont.StyleHint.Monospace)
-        self.readout.setFont(mono)
+        self.readout.setFont(theme.mono_font())
         self.readout.setMinimumWidth(230)
         self.readout.setAlignment(Qt.AlignmentFlag.AlignRight | Qt.AlignmentFlag.AlignVCenter)
         self.update_counter()  # time and frame counter: off unless chosen in Settings
@@ -288,12 +253,16 @@ class PlayerScreen(QWidget):
 
         self._build_timer_menu()
         self._relayout()
-        self.tools.set_mode(str(settings.ui_value("draw/mode", "quick")))
-        self.tools.set_style(str(settings.ui_value("draw/style", "solid")))
-        self.tools.set_colour(str(settings.ui_value("draw/colour", "#ff3b30")))
+        self.tools.set_mode(settings.ui_value("draw/mode", "quick"))
+        self.tools.set_style(settings.ui_value("draw/style", "solid"))
+        self.tools.set_colour(settings.ui_value("draw/colour", "#ff3b30"))
         self.refresh()
 
     # --- what's showing -----------------------------------------------------
+    @property
+    def views_shown(self) -> int:
+        return self.rows * self.cols
+
     def lead(self) -> Optional[int]:
         # The clip the timeline counts in: the selected view, else the first loaded.
         if self.sync.tracks[self.active] is not None:
@@ -301,16 +270,10 @@ class PlayerScreen(QWidget):
         loaded = [i for i in self.sync.loaded() if i < self.views_shown]
         return loaded[0] if loaded else None
 
-    def has_clip(self) -> bool:
-        return bool(self.sync.loaded())
-
     def has_content(self) -> bool:
-        return any(p.has_content for p in self.panes[:self.views_shown])
+        return any(p.item for p in self.panes[:self.views_shown])
 
-    def active_clip(self) -> Optional[ClipInfo]:
-        return self.panes[self.active].clip
-
-    def active_item(self):
+    def active_item(self) -> Optional[ClipInfo | BoardInfo]:
         return self.panes[self.active].item
 
     # --- scenes -------------------------------------------------------------
@@ -320,12 +283,12 @@ class PlayerScreen(QWidget):
         self.save_timer.stop()
         self.saving = False
         for pane in self.panes:
-            pane.unload()
+            pane.load()
         self.sync.clear()
         self._undo.clear()
         self._redo.clear()
         self._history_changed()
-        self.rows, self.cols, self.views_shown = 1, 1, 1
+        self.rows, self.cols = 1, 1
         self.active = 0
         self._jog_last = None
         self.timer_mode = None
@@ -334,34 +297,22 @@ class PlayerScreen(QWidget):
         self.refresh()
         self.activeClipChanged.emit()
 
-    def load_scene(self, scene: Scene, clips: dict[str, ClipInfo],
-                   boards: Optional[dict[str, BoardInfo]] = None):
+    def load_scene(self, scene: Scene, items: dict[str, ClipInfo | BoardInfo]):
         # Show a saved scene: its views, clips, boards, sync, zoom and position.
-        # `clips` / `boards`: the libraries by id (missing ones show as empty views).
+        # `items`: the libraries by id (missing ones show as empty views).
         self.clear()
-        self._loading = True
         self.rows, self.cols = scene.rows, scene.cols
-        self.views_shown = scene.rows * scene.cols
-        self.sync.time = Fraction(scene.time)
-        for i, slot in enumerate(scene.slots[:MAX_VIEWS]):
-            if slot is not None and slot.is_board:
-                board = (boards or {}).get(slot.board_id)
-                if board is not None:
-                    self._show_board(i, board, crop=slot.crop, saved_drawings=slot.drawings)
-                continue
-            info = clips.get(slot.clip_id) if slot else None
-            if info is None:
-                continue
-            self.sync.load(i, info.rate, info.frame_count, offset=Fraction(slot.offset))
-            self.panes[i].load(info, FrameSource(info, cache_mb=160), crop=slot.crop, saved_drawings=slot.drawings)
-        self.sync.seek(self.sync.time)  # keep it within the clips
-        self.active = min(scene.active, self.views_shown - 1)
+        for i, slot in enumerate(scene.slots):
+            item = items.get(slot.item_id) if slot else None
+            if item is not None:
+                self._show(i, item, Fraction(slot.offset), slot.crop, slot.drawings)
+        self.sync.seek(Fraction(scene.time))
+        self.active = scene.active
         saved_timer = timer_mod.parse(scene.timer)
         self.timer_mode, self.timer_zero = saved_timer if saved_timer else (None, Fraction(0))
         self.loop = loop_mod.parse(scene.loop)
         self._relayout()
         self.refresh()
-        self._loading = False
         self.saving = True
         self.activeClipChanged.emit()
 
@@ -369,22 +320,20 @@ class PlayerScreen(QWidget):
         # Copy what's on screen into `scene` (for saving).
         scene.rows, scene.cols, scene.views = self.rows, self.cols, self.views_shown
         scene.slots = []
-        for i in range(self.views_shown):
-            pane = self.panes[i]
-            off = self.sync.offset(i)
-            if pane.board is not None:
-                scene.slots.append(SceneSlot(board_id=pane.board.id, crop=pane.crop_list(), drawings=list(pane.view.layer.hold)))
-            elif pane.clip and off is not None:
-                scene.slots.append(SceneSlot(clip_id=pane.clip.id, offset=str(off), crop=pane.crop_list(), drawings=list(pane.view.layer.hold)))
-            else:
-                scene.slots.append(None)
+        for i, pane in enumerate(self.panes[:self.views_shown]):
+            slot = SceneSlot(crop=pane.crop_list(), drawings=list(pane.view.layer.hold))
+            if pane.board:
+                slot.board_id = pane.board.id
+            elif pane.clip:
+                slot.clip_id, slot.offset = pane.clip.id, str(self.sync.offset(i))
+            scene.slots.append(slot if pane.item else None)
         scene.time = str(self.sync.time)
         scene.active = self.active
         scene.timer = ({"mode": self.timer_mode, "zero": str(self.timer_zero)} if self.timer_mode else None)
         scene.loop = self.loop.to_dict() if self.loop else None
 
     def _changed(self):
-        if self.saving and not self._loading:
+        if self.saving:
             self.save_timer.start(SAVE_DELAY_MS)
 
     def flush_save(self):
@@ -393,84 +342,55 @@ class PlayerScreen(QWidget):
             self.save_timer.stop()
             self.saveRequested.emit()
 
-    def open_slots(self) -> list[int]:
-        return [i for i in range(self.views_shown) if not self.panes[i].has_content]
-
-    # --- loading clips ------------------------------------------------------
-    def load_clip(self, info: ClipInfo, index: Optional[int] = None):
-        # Show `info` in view `index` (default: the selected view).
-        i = self.active if index is None else index
+    # --- loading clips and boards --------------------------------------------
+    def load(self, item: ClipInfo | BoardInfo, i: int):
+        # Show `item` in view i.
         if i >= self.views_shown:
             return
-        if i != self.active:
-            self.set_active(i)
+        self.set_active(i)
         pane = self.panes[i]
-        if pane.clip and pane.clip.id == info.id:
+        if pane.item and pane.item.id == item.id:
             return
         self.pause()
         self._forget_undo(pane)
-        self.sync.load(i, info.rate, info.frame_count)
-        pane.load(info, FrameSource(info, cache_mb=160))
+        self._show(i, item)
         self.refresh()
         self.activeClipChanged.emit()
 
-    def load_board(self, board: BoardInfo, index: Optional[int] = None):
-        # Show `board` in view `index` (default: the selected view).
-        i = self.active if index is None else index
-        if i >= self.views_shown:
-            return
-        if i != self.active:
-            self.set_active(i)
-        pane = self.panes[i]
-        if pane.board and pane.board.id == board.id:
-            return
-        self.pause()
-        self._forget_undo(pane)
-        self._show_board(i, board)
-        self.refresh()
-        self.activeClipChanged.emit()
+    def load_in_empty(self, item: ClipInfo | BoardInfo) -> bool:
+        # Show `item` in an empty view (the selected one, if it's empty).
+        # False if there isn't one.
+        empty = [i for i in range(self.views_shown) if not self.panes[i].item]
+        if not empty:
+            return False
+        self.load(item, self.active if self.active in empty else empty[0])
+        return True
 
-    def _show_board(self, i: int, board: BoardInfo, crop: Optional[list] = None, saved_drawings: Optional[list] = None):
-        if self.sync.tracks[i] is not None:
-            self.sync.unload(i)  # a board has no place on the timeline
+    def _show(self, i: int, item: ClipInfo | BoardInfo, offset: Optional[Fraction] = None,
+              crop: Optional[list] = None, saved_drawings: Iterable = ()):
+        if isinstance(item, ClipInfo):
+            self.sync.load(i, item.rate, item.frame_count, offset)
+            self.panes[i].load(item, FrameSource(item), crop, saved_drawings)
+            return
+        self.sync.unload(i)  # a board has no place on the timeline
         try:
-            picture = load_image(board)
-        except OSError:
-            self.panes[i].unload()
-            return
-        self.panes[i].load_board(board, picture, crop=crop, saved_drawings=saved_drawings)
+            self.panes[i].load(item, None, crop, saved_drawings)
+        except OSError:  # its picture can't be read
+            self.panes[i].load()
 
     def _add_clicked(self, i: int):
         self.set_active(i)
         self.addClipRequested.emit(i)
 
-    def _crop_changed(self):
-        self._update_overlay()
-        self._changed()
-
     def _unload(self, i: int):
-        self.panes[i].unload()
+        self.panes[i].load()
         self.sync.unload(i)
 
-    def unload_clips(self, ids: list[str]):
-        # Clips deleted from the library: stop showing them.
-        self._unload_where(lambda pane: pane.clip is not None and pane.clip.id in ids)
-
-    def unload_boards(self, ids: list[str]):
-        # Boards deleted: stop showing them.
-        self._unload_where(lambda pane: pane.board is not None and pane.board.id in ids)
-
-    def _unload_where(self, test):
-        changed = False
+    def unload_items(self, ids: list[str]):
+        # Clips or boards deleted from the library: stop showing them.
         for i, pane in enumerate(self.panes):
-            if test(pane):
-                self._forget_undo(pane)
-                self._unload(i)
-                changed = True
-        if changed:
-            self.pause()
-            self.refresh()
-            self.activeClipChanged.emit()
+            if pane.item and pane.item.id in ids:
+                self.remove_item(i)
 
     # --- views --------------------------------------------------------------
     def set_view_count(self, n: int):
@@ -491,19 +411,23 @@ class PlayerScreen(QWidget):
         old = self.views_shown
         n = rows * cols
         for i in range(n, MAX_VIEWS):
-            if self.panes[i].has_content:
-                self._unload(i)
-        self.rows, self.cols, self.views_shown = rows, cols, n
+            self._unload(i)
+        self.rows, self.cols = rows, cols
         # Adding views: select the first new (empty) one, ready for a clip.
         self.active = old if n > old else min(self.active, n - 1)
         self._relayout()
         self.refresh()
         self.activeClipChanged.emit()
 
-    def remove_clip(self, i: int):
+    def _close_clicked(self, i: int):
+        # First ✕ empties the view; ✕ on an empty view closes it.
+        if self.panes[i].item:
+            self.remove_item(i)
+        else:
+            self.close_view(i)
+
+    def remove_item(self, i: int):
         # Empty view i (it shows "+" again). Its drawings go with the clip or board.
-        if not self.panes[i].has_content:
-            return
         self.pause()
         self._unload(i)
         self._forget_undo(self.panes[i])
@@ -512,12 +436,12 @@ class PlayerScreen(QWidget):
 
     def close_view(self, i: int):
         if self.views_shown == 1:
-            self.remove_clip(0)
+            self.remove_item(0)
             return
         self.pause()
         pane = self.panes.pop(i)
         self._forget_undo(pane)
-        pane.unload()
+        pane.load()
         self.panes.append(pane)
         self.sync.remove_slot(i)
         n = self.views_shown - 1
@@ -528,7 +452,6 @@ class PlayerScreen(QWidget):
             self.rows, self.cols = n, 1
         else:
             self.rows, self.cols = DEFAULT_LAYOUTS[n]
-        self.views_shown = n
         if self.active > i or self.active >= n:
             self.active = max(0, self.active - 1)
         self._relayout()
@@ -540,24 +463,20 @@ class PlayerScreen(QWidget):
         i = self.panes.index(pane)
         self.set_active(i)
         menu = QMenu(self)
-        if pane.has_content:
-            what = "board" if pane.board is not None else "clip"
-            menu.addAction("Replace…").triggered.connect(lambda _c=False: self._add_clicked(i))
-            menu.addAction(f"Remove {what}").triggered.connect(lambda _c=False: self.remove_clip(i))
+        if pane.item:
+            menu_action(menu, "Replace…", lambda: self._add_clicked(i))
+            menu_action(menu, "Remove board" if pane.board else "Remove clip",
+                        lambda: self.remove_item(i))
         else:
-            menu.addAction("Add clip or board…").triggered.connect(lambda _c=False: self._add_clicked(i))
+            menu_action(menu, "Add clip or board…", lambda: self._add_clicked(i))
         if self.views_shown > 1:
             menu.addSeparator()
-            menu.addAction("Close view").triggered.connect(lambda _c=False: self.close_view(i))
-        if pane.view.layer.selected_drawing() is not None:
-            menu.addSeparator()
-            menu.addAction("Delete drawing").triggered.connect(
-                lambda _c=False: self.delete_selected_drawing())
+            menu_action(menu, "Close view", lambda: self.close_view(i))
         if pane.view.layer.visible():
-            if pane.view.layer.selected_drawing() is None:
-                menu.addSeparator()
-            menu.addAction("Clear drawings here").triggered.connect(
-                lambda _c=False: self.clear_view_drawings(pane))
+            menu.addSeparator()
+            if pane.view.layer.selected_drawing() is not None:
+                menu_action(menu, "Delete drawing", self.delete_selected_drawing)
+            menu_action(menu, "Clear drawings here", lambda: self.clear_view_drawings(pane))
         menu.exec(pos)
 
     def set_active(self, i: int):
@@ -581,8 +500,7 @@ class PlayerScreen(QWidget):
         for i in range(self.views_shown):
             r, c = divmod(i, self.cols)
             pane = self.panes[i]
-            pane.set_index(i)
-            pane.set_split(split)
+            pane.arrange(i, split)
             pane.set_active(i == self.active)
             self.grid.addWidget(pane, r, c)
             self.grid.setRowStretch(r, 1)
@@ -609,7 +527,6 @@ class PlayerScreen(QWidget):
         for pane in self.panes:
             pane.view.set_crop_mode(False)
             pane.view.set_tool(tool)
-        self._update_overlay()
 
     def put_down_tool(self):
         if self.tools.tool is not None:
@@ -641,23 +558,17 @@ class PlayerScreen(QWidget):
         if style is not None:
             d.style = style
         pane.view.layer.redraw(d.id)
-        if pane.view.layer.is_saved(d.id):
-            self._changed()
 
     def _drawing_finished(self, pane: VideoPane, d):
-        quick = self.tools.mode == "quick"
         self._push_undo([pane])
-        pane.view.layer.add(d, quick=quick)
-        if not quick:
-            self._changed()
+        pane.view.layer.add(d, quick=self.tools.mode == "quick")
 
     def clear_view_drawings(self, pane: VideoPane):
         # "Clear Drawings": remove the drawings on screen now in this view.
         if not pane.view.layer.visible():
             return
         self._push_undo([pane])
-        if pane.view.layer.clear_visible():
-            self._changed()
+        pane.view.layer.clear_visible()
 
     # --- selected drawing ---------------------------------------------------
     def selected_drawing(self):
@@ -687,50 +598,23 @@ class PlayerScreen(QWidget):
             found[0].view.select(None)
         return found is not None
 
-    def delete_selected_drawing(self) -> bool:
+    def delete_selected_drawing(self):
         found = self.selected_drawing()
         if found is None:
-            return False
+            return
         pane, d = found
         self._push_undo([pane])
-        saved = pane.view.layer.is_saved(d.id)
         pane.view.layer.remove(d.id)
-        if saved:
-            self._changed()
         self.drawingSelectionChanged.emit()
-        return True
-
-    def _edit_finished(self, pane: VideoPane, moved: bool):
-        if not moved:
-            if self._undo:
-                self._undo.pop()  # just a click: nothing to undo
-                self._history_changed()
-            return
-        self._redo.clear()  # a real change
-        self._history_changed()
-            
-            # if self._undo:
-            #     self._undo.pop()  # just a click: nothing to undo
-            # return
-        d = pane.view.layer.selected_drawing()
-        if d is not None and pane.view.layer.is_saved(d.id):
-            self._changed()
 
     # --- undo ---------------------------------------------------------------
-    # def _push_undo(self, panes: list[VideoPane]):
-    #     self._undo.append([(p, p.view.layer.snapshot()) for p in panes])
-    #     del self._undo[:-50]  # keep the last 50 steps
-
-    # def _forget_undo(self, pane: VideoPane):
-    #     # The view's clip changed: its old drawings can't come back.
-    #     self._undo = [e for e in self._undo if all(p is not pane for p, _snap in e)]
-
-    def _push_undo(self, panes: list[VideoPane], keep_redo: bool = False):
+    def _push_undo(self, panes: list[VideoPane]):
+        # Call just before changing these views' drawings.
         self._undo.append([(p, p.view.layer.snapshot()) for p in panes])
         del self._undo[:-50]  # keep the last 50 steps
-        if not keep_redo:
-            self._redo.clear()  # a new change: what was undone can't be redone
+        self._redo.clear()  # a new change: what was undone can't be redone
         self._history_changed()
+        self._changed()
 
     def _forget_undo(self, pane: VideoPane):
         # The view's clip changed: its old drawings can't come back.
@@ -753,21 +637,18 @@ class PlayerScreen(QWidget):
         menu = QMenu(self.tools.timer_tool)
         self.timer_actions = {}
         for mode, name in timer_mod.MODE_NAMES.items():
-            a = menu.addAction(f"{name}  ({timer_mod.MODES[mode]})")
+            a = menu_action(menu, f"{name}  ({timer_mod.MODES[mode]})",
+                            lambda m=mode: self.start_timer(m))
             a.setCheckable(True)
-            a.triggered.connect(lambda _c=False, m=mode: self.start_timer(m))
             self.timer_actions[mode] = a
         menu.addSeparator()
-        self.act_timer_zero = menu.addAction("Set zero to this frame  (T)")
-        self.act_timer_zero.triggered.connect(lambda _c=False: self.set_timer_zero_here())
-        self.act_timer_badge = menu.addAction("Show timer on the video")
-        self.act_timer_badge.setCheckable(True)
-        self.timer_on_video = _truthy(settings.ui_value("timer/on_video", True))
-        self.act_timer_badge.setChecked(self.timer_on_video)
-        self.act_timer_badge.triggered.connect(lambda checked=False: self._timer_badge_toggled(checked))
+        menu_action(menu, "Set zero to this frame  (T)", self.set_timer_zero_here)
+        self.timer_on_video = settings.ui_value("timer/on_video", True)
+        badge = menu_action(menu, "Show timer on the video", self._toggle_timer_badge)
+        badge.setCheckable(True)
+        badge.setChecked(self.timer_on_video)
         menu.addSeparator()
-        self.act_timer_off = menu.addAction("Turn timer off")
-        self.act_timer_off.triggered.connect(lambda _c=False: self.timer_off())
+        self.act_timer_off = menu_action(menu, "Turn timer off", self.timer_off)
         self.tools.timer_tool.setMenu(menu)
 
     def start_timer(self, mode: str):
@@ -786,7 +667,7 @@ class PlayerScreen(QWidget):
         if self.lead() is None:
             return
         if self.timer_mode is None:
-            self.start_timer(str(settings.ui_value("timer/mode", "du")) or "du")
+            self.start_timer(settings.ui_value("timer/mode", "du"))
         self.timer_zero = self.sync.time
         self.refresh()
 
@@ -812,15 +693,10 @@ class PlayerScreen(QWidget):
             return
         self.refresh()
 
-    def _timer_badge_toggled(self, on: bool):
-        self.timer_on_video = bool(on)
+    def _toggle_timer_badge(self):
+        self.timer_on_video = not self.timer_on_video
         settings.set_ui_value("timer/on_video", self.timer_on_video)
         self.refresh()
-
-    def timer_text(self) -> str:
-        if self.timer_mode is None:
-            return ""
-        return timer_mod.display(self.timer_mode, self.timer_zero, self.sync.time)
 
     def _update_timer(self, lead: Optional[int]):
         button = self.tools.timer_tool
@@ -836,7 +712,7 @@ class PlayerScreen(QWidget):
             self.timer_badge.hide()
             return
         label = timer_mod.MODES[self.timer_mode]
-        text = self.timer_text()
+        text = timer_mod.display(self.timer_mode, self.timer_zero, self.sync.time)
         button.setText(f"{label}\n{text}")
         zero_at = self.sync.tracks[lead].position(self.timer_zero)
         self.main_bar.set_marker("timer", zero_at, f"Timer zero ({label}) — drag to move it")
@@ -903,22 +779,12 @@ class PlayerScreen(QWidget):
         bar.set_band(start, end, LOOP_BAND)
 
     # --- jog wheel ----------------------------------------------------------
-    def _jog_step(self, n: int):
-        self._from_jog = True
-        try:
-            self.step(n)
-        finally:
-            self._from_jog = False
-
     def _spin_jog(self, lead: Optional[int]):
-        # Turn the jog wheel along with playback and scrubbing (the wheel
-        # already turned itself if it did the stepping).
-        pos = self.sync.lead_position(lead) if lead is not None else None
-        now = (lead, pos) if lead is not None else None
-        last = self._jog_last
-        if now and last and now[0] == last[0] and not self._from_jog:
+        # Turn the jog wheel along with stepping, playback and scrubbing.
+        now = (lead, self.sync.lead_position(lead)) if lead is not None else None
+        last, self._jog_last = self._jog_last, now
+        if now and last and now[0] == last[0]:
             self.tools.jog.spin(now[1] - last[1])
-        self._jog_last = now
 
     def saved_drawing_count(self) -> int:
         return sum(len(self.panes[i].view.layer.hold) for i in range(self.views_shown))
@@ -929,18 +795,6 @@ class PlayerScreen(QWidget):
         self._push_undo(shown)
         for pane in shown:
             pane.view.layer.clear_all()
-        self._changed()
-
-    # commented out while testing undo/redo buttons.
-    # def undo_drawing(self) -> bool:
-    #     # Put the drawings back how they were before the last change.
-    #     if not self._undo:
-    #         return False
-    #     for pane, snap in self._undo.pop():
-    #         pane.view.layer.restore(snap)
-    #     self._changed()
-    #     self.drawingSelectionChanged.emit()
-    #     return True
 
     def undo_drawing(self) -> bool:
         # Put the drawings back how they were before the last change.
@@ -970,23 +824,17 @@ class PlayerScreen(QWidget):
         self.set_active(self.panes.index(pane))
         view = pane.view
         if view.crop is not None:
-            view.reset_crop()
+            view.set_crop(None)
         elif view.crop_mode:
             view.set_crop_mode(False)
         else:
             self.pause()
             self.put_down_tool()  # cropping and drawing both use the mouse
             view.set_crop_mode(True)
-        self._update_overlay()
-
-    def _update_overlay(self):
-        # Each view's crop button: shown when it has a clip or board.
-        for i, pane in enumerate(self.panes):
-            pane.view.update_crop_button(i < self.views_shown and pane.has_content)
 
     def update_counter(self):
         # The time and frame counter by the timeline (File → Settings → Player).
-        self.readout.setVisible(bool(settings.player.show_counter))
+        self.readout.setVisible(settings.player.show_counter)
 
     # --- moving -------------------------------------------------------------
     def refresh(self):
@@ -1000,16 +848,10 @@ class PlayerScreen(QWidget):
         lead = self.lead()
         has = lead is not None
 
-        self.main_bar.blockSignals(True)
         if has:
-            lo, hi = self.sync.lead_bounds(lead)
-            self.main_bar.setRange(lo, hi)
-            self.main_bar.setPageStep(max(1, round(self.panes[lead].source.fps)))
-            self.main_bar.setValue(self.sync.lead_position(lead))
+            self.main_bar.show_value(*self.sync.lead_bounds(lead), self.sync.lead_position(lead))
         else:
-            self.main_bar.setRange(0, 0)
-        self.main_bar.blockSignals(False)
-
+            self.main_bar.show_value(0, 0, 0)
         for w in self.transport_buttons + [self.main_bar, self.speed_box, self.tools.jog]:
             w.setEnabled(has)
         if has:
@@ -1022,7 +864,6 @@ class PlayerScreen(QWidget):
         self._spin_jog(lead)
         self._update_timer(lead)
         self._update_loop(lead)
-        self._update_overlay()
         self._prefetch(lead)
         self._changed()
 
@@ -1033,9 +874,8 @@ class PlayerScreen(QWidget):
         if lead is None:
             return
         playing = self.timer.isActive()
-        steps = (range(1, PREFETCH_PLAYING + 1) if playing
-                 else [1, -1] + list(range(2, PREFETCH_STEPPING + 1)) + list(range(-2, -PREFETCH_STEPPING - 1, -1)))
-        times = [self._time_after(lead, k, playing) for k in steps]
+        times = [self._time_after(lead, k, playing)
+                 for k in (PREFETCH_PLAYING if playing else PREFETCH_PAUSED)]
         for i in range(self.views_shown):
             track = self.sync.tracks[i]
             if track is not None:
@@ -1112,19 +952,16 @@ class PlayerScreen(QWidget):
             self.sync.to_start()
         rate = float(self.sync.tracks[lead].rate)
         self.timer.start(max(1, round(1000 / (rate * self.speed))))
-        self.btn_play.setIcon(self.icon_pause)
+        self._update_play_icon()
         self.refresh()  # after starting, so it decodes ahead for playing
 
     def pause(self):
-        self.timer.stop()
-        self.btn_play.setIcon(self.icon_play)
+        if self.timer.isActive():
+            self.timer.stop()
+            self._update_play_icon()
 
-    def _restyle_icons(self):
-        # The colour scheme changed: play / pause icons in its colour.
-        self.icon_play = icon("play")
-        self.icon_pause = icon("pause")
-        if hasattr(self, "btn_play"):
-            self.btn_play.setIcon(self.icon_pause if self.timer.isActive() else self.icon_play)
+    def _update_play_icon(self):
+        self.btn_play.setIcon(icon("pause" if self.timer.isActive() else "play"))
 
     def _tick(self):
         lead = self.lead()
@@ -1144,8 +981,3 @@ class PlayerScreen(QWidget):
         self.speed = float(self.speed_box.currentData())
         if self.timer.isActive():
             self.play()  # restart with the new interval
-
-
-def _truthy(v) -> bool:
-    # QSettings gives booleans back as "true"/"false" strings on some systems.
-    return v is True or str(v).lower() in ("true", "1")

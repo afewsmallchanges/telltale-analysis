@@ -1,4 +1,4 @@
-# main_window.py
+# src/telltale/ui/main_window.py
 # The main window: the start screen (library) and the player, the menus
 # (File | Edit | View | Help), importing clips, keyboard shortcuts, which
 # scene (or quick view) the player is showing, and unloading / loading
@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import sys
 from pathlib import Path
 from typing import Callable, Optional
 
@@ -16,7 +17,6 @@ from PySide6.QtWidgets import (
     QFileDialog,
     QMainWindow,
     QMenu,
-    QMessageBox,
     QProgressDialog,
     QStackedWidget,
 )
@@ -28,14 +28,23 @@ from ..core.clip import ClipInfo
 from ..core.library import Library, clip_id
 from ..core.projects import MAX_CLIPS_PER_SCENE, ProjectStore
 from . import help_dialogs, theme
-from .import_worker import ImportWorker, LoadWorker
-from .dialogs import ClipPickerDialog, ask_choice, ask_name
-from .library_screen import LibraryScreen, format_bytes, plural, scene_icon, scene_items
+from .import_worker import ImportWorker
+from .dialogs import ask_choice, ask_name, confirm, show_errors
+from .library_screen import (
+    BoardGrid,
+    ClipGrid,
+    LibraryScreen,
+    PickerDialog,
+    format_bytes,
+    plural,
+    scene_icon,
+)
 from .picture_reader import read_picture
 from .player import PlayerScreen
 from .settings_dialog import SettingsDialog
 
 APP_TITLE = "Telltale Analysis"
+MACOS = sys.platform == "darwin"
 VIDEO_EXTENSIONS = {".mp4", ".mov", ".mkv", ".avi", ".mts", ".m2ts", ".ts", ".webm", ".mxf", ".m4v", ".lrv", ".insv", ".wmv"}
 VIDEO_FILTER = ("Video files (" + " ".join(f"*{e}" for e in sorted(VIDEO_EXTENSIONS)) + ");;All files (*)")
 PICTURE_FILTER = ("Pictures and diagrams (" + " ".join(f"*{e}" for e in sorted(IMAGE_EXTENSIONS)) + ");;All files (*)")
@@ -62,14 +71,12 @@ class MainWindow(QMainWindow):
         h.newProjectFromClips.connect(self.new_project_from_clips)
         h.newSceneFromClips.connect(self.new_scene)
         h.openScene.connect(self.open_scene)
-        h.newSceneRequested.connect(lambda pid: self.new_scene(pid))
+        h.newSceneRequested.connect(self.new_scene)
         h.importRequested.connect(self.import_dialog)
-        h.clipsDeleted.connect(self._clips_deleted)
         h.importBoardsRequested.connect(self.import_boards_dialog)
-        h.openBoard.connect(self.quick_view)
-        h.boardsDeleted.connect(self._boards_deleted)
+        h.itemsDeleted.connect(self._items_deleted)
         h.entryChanged.connect(self._update_state)
-        h.loadProjectRequested.connect(lambda pid: self.load_project(pid))
+        h.loadProjectRequested.connect(self.load_project)
         h.unloadProjectRequested.connect(self.unload_project)
 
         self.player = PlayerScreen()
@@ -90,17 +97,8 @@ class MainWindow(QMainWindow):
         self.stack.addWidget(self.player)
         self.setCentralWidget(self.stack)
 
-        # Import state
+        # The import that's running, if any
         self._worker: Optional[ImportWorker] = None
-        self._progress: Optional[QProgressDialog] = None
-        self._import_project: Optional[str] = None
-        self._play_after = False
-        self._imported: list[ClipInfo] = []
-        self._import_errors: list[tuple[str, str]] = []
-        # Loading state (re-making unloaded clips' frames)
-        self._after_load: Optional[Callable[[], object]] = None
-        self._load_errors: list[tuple[str, str]] = []
-        self._load_cancelled = False
 
         self._build_menus()
         self._build_player_shortcuts()
@@ -109,6 +107,21 @@ class MainWindow(QMainWindow):
         # The player's Scenes panel thumbnails, redrawn in a new colour scheme
         theme.on_change(self, lambda _t: self._refresh_scenes_panel(), now=False)
         self.show_library()
+
+    @property
+    def on_player(self) -> bool:
+        return self.stack.currentWidget() is self.player
+
+    def _status(self, text: str, ms: int = 0):
+        self.statusBar().showMessage(text, ms)
+
+    def _refresh_home(self):
+        if not self.on_player:
+            self.home.refresh()
+
+    def _items(self) -> dict[str, ClipInfo | BoardInfo]:
+        # Every clip and board, by id.
+        return {x.id: x for x in self.library.clips() + self.boards.boards()}
 
     # --- menus --------------------------------------------------------------
     def _action(self, menu: QMenu, text: str, slot: Callable[[], object],
@@ -143,6 +156,8 @@ class MainWindow(QMainWindow):
         edit_menu = mb.addMenu("&Edit")
         self.act_rename = self._action(edit_menu, "&Rename…", self.home.rename_selected, "F2")
         self.act_delete = self._action(edit_menu, "&Delete", self._delete, "Delete")
+        if MACOS:  # a Mac's "delete" key is Backspace
+            self.act_delete.setShortcuts([QKeySequence("Delete"), QKeySequence("Backspace")])
         self.act_delete.setToolTip("Player: delete the selected drawing. "
                                    "Scenes tab: delete the selected scenes. "
                                    "Clips tab: remove the selected clips from the project. "
@@ -151,7 +166,7 @@ class MainWindow(QMainWindow):
         self.act_select_all = self._action(edit_menu, "Select &all", self.home.select_all, "Ctrl+A")
         edit_menu.addSeparator()
         self.act_undo_drawing = self._action(edit_menu, "&Undo drawing", self._undo_drawing, "Ctrl+Z")
-        self.act_redo_drawing = self._action(edit_menu, "R&edo drawing", self._redo_drawing, "Ctrl+Shift+Z")
+        self.act_redo_drawing = self._action(edit_menu, "R&edo drawing", self._redo_drawing)
         self.act_redo_drawing.setShortcuts([QKeySequence("Ctrl+Shift+Z"), QKeySequence("Ctrl+Y")])
         self.act_clear_all = self._action(edit_menu, "&Clear All", self._clear_all_drawings)
         self.act_clear_all.setToolTip("Remove every drawing in this scene, on every frame")
@@ -161,7 +176,9 @@ class MainWindow(QMainWindow):
         self.act_library = self._action(view_menu, "&Library", self.show_library, "Ctrl+1")
         self.act_player = self._action(view_menu, "&Player", self.show_player, "Ctrl+2")
         view_menu.addSeparator()
-        self._action(view_menu, "&Full screen", self.toggle_fullscreen, "F11")
+        act_full = self._action(view_menu, "&Full screen", self.toggle_fullscreen, "F11")
+        if MACOS:  # F11 shows the desktop on a Mac: use its usual ⌃⌘F
+            act_full.setShortcuts([QKeySequence(QKeySequence.StandardKey.FullScreen)])
         scheme_menu = view_menu.addMenu("&Colour scheme")
         scheme_group = QActionGroup(self)
         scheme_group.setExclusive(True)
@@ -204,28 +221,27 @@ class MainWindow(QMainWindow):
             "Home": p.to_start,
             "End": p.to_end,
             "F": self.toggle_fullscreen,
-            "Backspace": p.delete_selected_drawing,
             "T": p.set_timer_zero_here,
             "L": p.toggle_loop,
             "I": p.set_loop_start_here,
             "O": p.set_loop_end_here,
         }
+        if not MACOS:  # on a Mac, Backspace is Edit → Delete's key (the same thing here)
+            keys["Backspace"] = p.delete_selected_drawing
         for n in range(1, 5):  # Ctrl+Shift+1..4: number of views
             keys[f"Ctrl+Shift+{n}"] = lambda n=n: p.set_view_count(n)
         for seq, slot in keys.items():
             QShortcut(QKeySequence(seq), self.player, activated=slot)
 
     def _update_state(self):
-        on_library = self.stack.currentWidget() is self.home
+        on_library = not self.on_player
         self.act_rename.setEnabled(on_library and (self.home.current_project_id() is not None
                                                    or self.home.on_boards()))
         self.act_delete.setEnabled(on_library or self.player.selected_drawing() is not None)
         self.act_select_all.setEnabled(on_library)
         self.act_library.setEnabled(not on_library)
-        # self.act_undo_drawing.setEnabled(not on_library) #commented while testing undo /redo buttons
         self.act_undo_drawing.setEnabled(not on_library and self.player.can_undo())
         self.act_redo_drawing.setEnabled(not on_library and self.player.can_redo())
-
         self.act_clear_all.setEnabled(not on_library)
         # Shown whenever the player is showing (a project scene or a quick view).
         self.act_return.setVisible(not on_library)
@@ -238,7 +254,7 @@ class MainWindow(QMainWindow):
             title = f"Quick view — {item.name}" if item else "Quick view"
         else:
             project = self.projects.get(self.scene_pid) if self.scene_pid else None
-            scene = project.scene(self.scene_id) if project and self.scene_id else None
+            scene = project.scene(self.scene_id) if project else None
             title = f"{scene.name} — {project.name}" if scene else ""
         self.setWindowTitle(f"{title} — {APP_TITLE}" if title else APP_TITLE)
 
@@ -273,24 +289,23 @@ class MainWindow(QMainWindow):
         project = self.projects.get(pid)
         scene = project.scene(sid) if project else None
         if scene is None:
-            self.statusBar().showMessage("That scene no longer exists.")
+            self._status("That scene no longer exists.")
             if (pid, sid) == (self.scene_pid, self.scene_id):
                 self._close_scene()
             return
-        clips = {c.id: c for c in self.library.clips()}
+        items = self._items()
         # Its clips' frames must be there first: load the project if it's
         # unloaded, or any clip that isn't loaded (opened again afterwards).
         if project.unloaded:
             self.load_project(pid, then=lambda: self.open_scene(pid, sid),
                               asking=f"open “{scene.name}”")
             return
-        needed = [clips[cid] for cid in scene.clip_ids() if cid in clips and not clips[cid].has_frames]
+        needed = [items[cid] for cid in scene.clip_ids() if cid in items and not items[cid].has_frames]
         if needed:
             self.ensure_frames(needed, lambda: self.open_scene(pid, sid))
             return
         self.scene_pid, self.scene_id, self.quick = pid, sid, False
-        boards = {b.id: b for b in self.boards.boards()}
-        self.player.load_scene(scene, clips, boards)
+        self.player.load_scene(scene, items)
         self._refresh_scenes_panel()
         self._show_player_screen()
 
@@ -304,12 +319,16 @@ class MainWindow(QMainWindow):
             return
         self.open_scene(pid, scene.id)
 
+    def _current_project(self) -> Optional[str]:
+        # The project being worked in, if any.
+        return self.scene_pid if self.on_player else self.home.current_project_id()
+
     def _new_scene_here(self):
-        pid = self.scene_pid if self.stack.currentWidget() is self.player else self.home.current_project_id()
+        pid = self._current_project()
         if pid:
             self.new_scene(pid)
         else:
-            self.statusBar().showMessage("Open or create a project first, then add scenes to it.")
+            self._status("Open or create a project first, then add scenes to it.")
 
     def _close_scene(self):
         self.scene_pid = self.scene_id = None
@@ -323,41 +342,21 @@ class MainWindow(QMainWindow):
 
     def _rename_scene(self, sid: str):
         self.player.flush_save()
-        scene = self.projects.get_scene(self.scene_pid, sid) if self.scene_pid else None
-        if not scene:
-            return
-        name = ask_name(self, "Rename scene", "Scene name:", scene.name)
-        if name is None:
-            return
-        try:
-            self.projects.rename_scene(self.scene_pid, sid, name)
-        except ValueError as e:
-            QMessageBox.warning(self, "Rename scene", str(e))
+        self.home.rename_scene(self.scene_pid, sid)
         self._refresh_scenes_panel()
         self._update_state()
 
     def _delete_scene(self, sid: str):
         self.player.flush_save()
-        pid = self.scene_pid
-        scene = self.projects.get_scene(pid, sid) if pid else None
-        if not scene:
-            return
-        answer = QMessageBox.question(
-            self, "Delete scene", f"Delete the scene “{scene.name}”?\n\nIts clips stay in the project.",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
-            QMessageBox.StandardButton.Cancel)
-        if answer != QMessageBox.StandardButton.Yes:
-            return
-        self.projects.delete_scene(pid, sid)
-        if sid == self.scene_id:
-            remaining = self.projects.get(pid).scenes
-            if remaining:
-                self.open_scene(pid, remaining[0].id)
-            else:
-                self._close_scene()
-                self.show_library()
-                return
-        self._refresh_scenes_panel()
+        self.home.delete_scenes(self.scene_pid, [sid])
+        left = self.projects.get(self.scene_pid).scenes
+        if any(s.id == self.scene_id for s in left):
+            self._refresh_scenes_panel()
+        elif left:  # the open scene was deleted
+            self.open_scene(self.scene_pid, left[0].id)
+        else:
+            self._close_scene()
+            self.show_library()
 
     def _save_scene(self):
         # Store what's on screen in the open scene (called shortly after changes).
@@ -366,12 +365,11 @@ class MainWindow(QMainWindow):
         scene = self.projects.get_scene(self.scene_pid, self.scene_id)
         if scene is None:
             return
+        shown = scene.rows, scene.cols, scene.item_ids()
         self.player.fill_scene(scene)
-        try:
-            self.projects.save_scene(self.scene_pid, scene)
-        except KeyError:
-            return
-        self._refresh_scenes_panel()
+        self.projects.save_scene(self.scene_pid, scene)
+        if (scene.rows, scene.cols, scene.item_ids()) != shown:
+            self._refresh_scenes_panel()  # its thumbnail changed
 
     def _refresh_scenes_panel(self):
         panel = self.player.scenes_panel
@@ -381,64 +379,45 @@ class MainWindow(QMainWindow):
         project = self.projects.get(self.scene_pid)
         if not project:
             return
-        clips = {c.id: c for c in self.library.clips()}
-        boards = {b.id: b for b in self.boards.boards()}
-        icons = {s.id: scene_icon(scene_items(s, clips, boards), s.rows, s.cols)
-                 for s in project.scenes}
+        items = self._items()
+        icons = {s.id: scene_icon(s, items) for s in project.scenes}
         panel.set_scenes(project.name, project.scenes, self.scene_id, icons)
 
     # --- clips into scenes, projects, quick view ----------------------------
     def _ask_open_clip(self, info: ClipInfo):
         # A clip was opened (double-click / Open / Open clip…): ask what to do.
-        on_library = self.stack.currentWidget() is self.home
-        pid = self.home.current_project_id() if on_library else self.scene_pid
-        if pid:
-            choice = ask_choice(self, "Open clip", f"What would you like to do with “{info.name}”?",
-                                ["New scene with this clip", "Quick view"])
-            if choice == 0:
-                self.new_scene(pid, [info])
-        else:
-            choice = ask_choice(self, "Open clip", f"What would you like to do with “{info.name}”?",
-                                ["Start a new project", "Quick view"])
-            if choice == 0:
-                self.new_project_from_clips([info])
+        pid = self._current_project()
+        choice = ask_choice(self, "Open clip", f"What would you like to do with “{info.name}”?",
+                            ["New scene with this clip" if pid else "Start a new project", "Quick view"])
         if choice == 1:
             self.quick_view(info)
+        elif choice == 0 and pid:
+            self.new_scene(pid, [info])
+        elif choice == 0:
+            self.new_project_from_clips([info])
 
     def new_project_from_clips(self, clips: list[ClipInfo]):
         # New project containing `clips`, with a first scene showing up to 4 of them.
-        name = ask_name(self, "New project", "Project name:", self.projects.unique_name())
-        if name is None:
-            return
-        try:
-            p = self.projects.create(name, [c.id for c in clips])
-        except ValueError as e:
-            QMessageBox.warning(self, "New project", str(e))
-            return
-        self.home.select_project(p.id)
-        self.new_scene(p.id, clips[:MAX_CLIPS_PER_SCENE])
+        p = ask_name(self, "New project", "Project name:", self.projects.unique_name(),
+                     lambda name: self.projects.create(name, [c.id for c in clips]))
+        if p:
+            self.home.select_project(p.id)
+            self.new_scene(p.id, clips[:MAX_CLIPS_PER_SCENE])
 
     def quick_view(self, info: ClipInfo | BoardInfo):
         # Look at a clip or board without a project. Nothing is saved.
         if isinstance(info, ClipInfo) and not info.has_frames:
-            answer = QMessageBox.question(
-                self, "Clip not loaded",
-                f"“{info.name}” isn't loaded: its frames were deleted when its project was "
-                "unloaded.\n\nRe-import it from the original video?",
-                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
-                QMessageBox.StandardButton.Yes)
-            if answer == QMessageBox.StandardButton.Yes:
-                self.ensure_frames([info], lambda: self.quick_view(self.library.get(info.id) or info),
+            if confirm(self, "Clip not loaded",
+                       f"“{info.name}” isn't loaded: its frames were deleted when its project was "
+                       "unloaded.\n\nRe-import it from the original video?", default_yes=True):
+                self.ensure_frames([info], lambda: self.quick_view(self.library.get(info.id)),
                                    "Loading clip")
             return
         self.player.flush_save()
         self.scene_pid = self.scene_id = None
         self.quick = True
         self.player.clear()
-        if isinstance(info, BoardInfo):
-            self.player.load_board(info, 0)
-        else:
-            self.player.load_clip(info, 0)
+        self.player.load(info, 0)
         self._refresh_scenes_panel()
         self._show_player_screen()
 
@@ -447,14 +426,9 @@ class MainWindow(QMainWindow):
         # zoom, boards and drawings).
         if not self.player.has_content():
             return
-        clips = [p.clip for p in self.player.panes[:self.player.views_shown] if p.clip]
-        name = ask_name(self, "Save as project", "Project name:", self.projects.unique_name())
-        if name is None:
-            return
-        try:
-            p = self.projects.create(name, [c.id for c in clips])
-        except ValueError as e:
-            QMessageBox.warning(self, "Save as project", str(e))
+        p = ask_name(self, "Save as project", "Project name:", self.projects.unique_name(),
+                     self.projects.create)
+        if not p:
             return
         scene = self.projects.create_scene(p.id)
         self.player.fill_scene(scene)
@@ -464,54 +438,47 @@ class MainWindow(QMainWindow):
 
     def _add_clip_to_view(self, i: int):
         # A view's "+": pick a clip from this project or the full library, or a board.
-        all_clips = list(reversed(self.library.clips()))
-        boards = list(reversed(self.boards.boards()))  # newest first
+        all_clips = self.library.clips()[::-1]  # newest first
         project = self.projects.get(self.scene_pid) if self.scene_pid else None
+        pages = [("Full library", ClipGrid(), all_clips,
+                  "The library is empty.\nImport clips first (File → Import clips)."),
+                 ("Boards", BoardGrid(), self.boards.boards()[::-1],
+                  "No boards yet.\nImport pictures or diagrams first (File → Import boards).")]
         if project:
             by_id = {c.id: c for c in all_clips}
-            project_clips = [by_id[cid] for cid in project.clip_ids if cid in by_id]
-            dialog = ClipPickerDialog(project.name, project_clips, all_clips, boards, self)
-        else:
-            dialog = ClipPickerDialog(None, None, all_clips, boards, self)
-        if not (dialog.exec() and dialog.chosen):
+            pages.insert(0, (f"This project ({project.name})", ClipGrid(),
+                             [by_id[cid] for cid in project.clip_ids if cid in by_id],
+                             "This project has no clips yet.\nPick one from the Full library tab."))
+        dialog = PickerDialog("Add a clip or board", "Choose a clip or board to show in this view.",
+                              pages, parent=self)
+        if not dialog.exec():
             return
-        chosen = dialog.chosen
+        chosen = dialog.chosen[0]
         if isinstance(chosen, BoardInfo):
-            self.player.load_board(chosen, i)  # boards aren't added to the project's clips
+            self.player.load(chosen, i)  # boards aren't added to the project's clips
             return
 
         def place():
-            info = self.library.get(chosen.id)
-            if info is None:
-                return
             if project:
-                self.projects.add_clips(project.id, [info.id])
-            self.player.load_clip(info, i)
+                self.projects.add_clips(project.id, [chosen.id])
+            self.player.load(self.library.get(chosen.id), i)
         self.ensure_frames([chosen], place, "Loading clip")  # if it was unloaded
 
     def _active_clip_changed(self):
         self._update_state()
         item = self.player.active_item()
-        info = self.player.active_clip()
         if isinstance(item, BoardInfo):
-            self.statusBar().showMessage(f"{item.name}   {item.width}×{item.height}   board")
-        elif info:
-            sound = "" if info.has_audio else "   no audio"
-            self.statusBar().showMessage(
-                f"{info.name}   {info.width}×{info.height}   "
-                f"{timebase.format_rate(info.rate)} fps   {info.frame_count} frames{sound}"
-            )
+            self._status(f"{item.name}   {item.width}×{item.height}   board")
+        elif item:
+            sound = "" if item.has_audio else "   no audio"
+            self._status(f"{item.name}   {item.width}×{item.height}   "
+                         f"{timebase.format_rate(item.rate)} fps   {item.frame_count} frames{sound}")
         else:
             self.statusBar().clearMessage()
 
-    def _clips_deleted(self, ids: list):
-        self.player.unload_clips(ids)
-        self.player.save_timer.stop()  # the library already removed them from scenes
-        self._update_state()
-
-    def _boards_deleted(self, ids: list):
-        self.player.unload_boards(ids)
-        self.player.save_timer.stop()  # already removed from the scenes on disk
+    def _items_deleted(self, ids: list):
+        self.player.unload_items(ids)
+        self.player.save_timer.stop()  # the library removes them from the scenes itself
         self._update_state()
 
     # --- unloading / loading projects --------------------------------------
@@ -521,8 +488,7 @@ class MainWindow(QMainWindow):
         project = self.projects.get(pid)
         if project is None:
             return
-        if self._worker is not None:
-            self.statusBar().showMessage("Busy importing — try again when it has finished.")
+        if self._busy():
             return
         self.player.flush_save()
         plan = storage.plan_unload(self.projects, self.library, pid)
@@ -546,11 +512,7 @@ class MainWindow(QMainWindow):
             text += (f"\n\nThe original video can't be found for: {names}{more}. "
                      "To load the project again you'll need to find "
                      f"{'it' if len(plan.no_original) == 1 else 'them'}.")
-        answer = QMessageBox.question(
-            self, "Unload project", text,
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
-            QMessageBox.StandardButton.Cancel)
-        if answer != QMessageBox.StandardButton.Yes:
+        if not confirm(self, "Unload project", text):
             return
         # The player lets go of this project's scene, or any clip about to go.
         freeing = {c.id for c in plan.free}
@@ -559,7 +521,7 @@ class MainWindow(QMainWindow):
         freed = storage.unload(self.projects, self.library, plan)
         self.home.refresh()
         self._update_state()
-        self.statusBar().showMessage(f"Unloaded “{project.name}”: freed {format_bytes(freed)}.", 8000)
+        self._status(f"Unloaded “{project.name}”: freed {format_bytes(freed)}.", 8000)
 
     def load_project(self, pid: str, then: Optional[Callable[[], object]] = None,
                      asking: Optional[str] = None):
@@ -569,22 +531,17 @@ class MainWindow(QMainWindow):
         if project is None:
             return
         todo = storage.clips_to_load(self.projects, self.library, pid)
-        if asking and todo:
-            answer = QMessageBox.question(
+        if asking and todo and not confirm(
                 self, "Load project",
                 f"“{project.name}” is unloaded. Load it to {asking}?\n\n"
                 f"This re-imports {plural(len(todo), 'clip')} from the original videos, "
-                "which takes about as long as importing them did.",
-                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
-                QMessageBox.StandardButton.Yes)
-            if answer != QMessageBox.StandardButton.Yes:
-                return
+                "which takes about as long as importing them did.", default_yes=True):
+            return
 
         def loaded():
             self.projects.set_unloaded(pid, False)
-            if self.stack.currentWidget() is self.home:
-                self.home.refresh()
-            self.statusBar().showMessage(f"Loaded “{project.name}”.", 5000)
+            self._refresh_home()
+            self._status(f"Loaded “{project.name}”.", 5000)
             if then is not None:
                 then()
         self.ensure_frames(todo, loaded, f"Loading “{project.name}”")
@@ -594,42 +551,20 @@ class MainWindow(QMainWindow):
         # Make sure these clips' frames exist, re-importing any that were
         # unloaded (in the background, with a progress dialog), then call
         # `then`. Nothing happens if it's cancelled or a clip can't be loaded.
-        missing = [c for c in clips if c is not None and not c.has_frames]
-        if not missing:
+        files = []
+        for c in clips:
+            if not c.has_frames:
+                src = self._find_original(c)
+                if src is None:
+                    self._status(f"Not loaded: the original video for “{c.name}” is needed.", 8000)
+                    return
+                files.append(src)
+        if files:
+            # Importing an unloaded clip's original again makes its frames.
+            self._import(files, title, "Re-importing {}…",
+                         lambda loaded: len(loaded) == len(files) and then())
+        else:
             then()
-            return
-        if self._worker is not None:
-            self.statusBar().showMessage("Busy importing — try again when it has finished.")
-            return
-        jobs = []
-        for c in missing:
-            src = self._find_original(c)
-            if src is None:
-                self.statusBar().showMessage(
-                    f"Not loaded: the original video for “{c.name}” is needed.", 8000)
-                return
-            jobs.append((c, src))
-
-        self.player.pause()
-        self._after_load = then
-        self._load_errors = []
-        self._load_cancelled = False
-        self._progress = QProgressDialog("Preparing…", "Cancel", 0, 1000, self)
-        self._progress.setWindowTitle(title)
-        self._progress.setWindowModality(Qt.WindowModality.WindowModal)
-        self._progress.setMinimumDuration(400)
-        self._progress.setAutoClose(False)
-        self._progress.setAutoReset(False)
-        self._progress.setValue(0)
-
-        worker = LoadWorker(self.library, jobs, self)
-        worker.progress.connect(self._load_progress)
-        worker.clipFailed.connect(lambda name, msg: self._load_errors.append((name, msg)))
-        worker.cancelled.connect(lambda: setattr(self, "_load_cancelled", True))
-        worker.finished.connect(self._load_finished)
-        self._progress.canceled.connect(worker.cancel_event.set)
-        self._worker = worker
-        worker.start()
 
     def _find_original(self, clip: ClipInfo) -> Optional[Path]:
         # The clip's original video: where it was last seen, or (if it's gone)
@@ -646,51 +581,62 @@ class MainWindow(QMainWindow):
         folder = path.parent if path.parent.is_dir() else Path.home()
         text = (f"The original video for “{clip.name}” isn't where it was imported from:\n"
                 f"{clip.source}\n\nIt's needed to re-import the clip's frames. Find it?")
-        while True:
-            answer = QMessageBox.question(
-                self, "Find the original video", text,
-                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
-                QMessageBox.StandardButton.Yes)
-            if answer != QMessageBox.StandardButton.Yes:
-                return None
+        while confirm(self, "Find the original video", text, default_yes=True):
             file, _ = QFileDialog.getOpenFileName(self, f"Find “{clip.name}”", str(folder),
                                                   VIDEO_FILTER)
             if not file:
-                return None
+                break
             if same(Path(file)):
                 return Path(file)
             folder = Path(file).parent
             text = (f"{Path(file).name} isn't the same video as “{clip.name}” (its contents "
                     "are different).\n\nFind the original?")
+        return None
 
-    def _load_progress(self, fraction: float, label: str):
-        if self._progress:
-            self._progress.setLabelText(f"Re-importing {label}…")
-            self._progress.setValue(int(fraction * 1000))
+    # --- background imports ---------------------------------------------------
+    def _busy(self) -> bool:
+        if self._worker is None:
+            return False
+        self._status("Busy importing — try again when it has finished.")
+        return True
 
-    def _load_finished(self):
-        if self._progress:
-            self._progress.reset()
-            self._progress.deleteLater()
-            self._progress = None
-        if self._worker:
-            self._worker.deleteLater()
-            self._worker = None
-        then, self._after_load = self._after_load, None
-        if self.stack.currentWidget() is self.home:
-            self.home.refresh()
-        if self._load_errors:
-            shown = self._load_errors[:5]
-            text = "\n\n".join(f"{name}:\n{msg}" for name, msg in shown)
-            if len(self._load_errors) > len(shown):
-                text += f"\n\n…and {len(self._load_errors) - len(shown)} more."
-            QMessageBox.warning(self, "Could not load", text)
+    def _import(self, files: list[Path], title: str, label: str,
+                then: Callable[[list[ClipInfo]], object]):
+        # Import `files` in the background with a progress dialog (`label`
+        # says what's being done to "{}"), then call `then` with the clips
+        # imported: fewer than `files` if some failed or it was cancelled.
+        if self._busy():
             return
-        if self._load_cancelled:
-            self.statusBar().showMessage("Loading cancelled.", 5000)
-            return
-        if then is not None:
-            then()
+        self.player.pause()
+        self._import_label, self._after_import = label, then
+        p = self._progress = QProgressDialog("Preparing…", "Cancel", 0, 1000, self)
+        p.setWindowTitle(title)
+        p.setWindowModality(Qt.WindowModality.WindowModal)
+        p.setMinimumDuration(400)  # already-imported clips finish instantly
+        p.setAutoClose(False)
+        p.setAutoReset(False)
+        p.setValue(0)
+
+        worker = self._worker = ImportWorker(self.library, files, self)
+        worker.progress.connect(self._import_progress)
+        worker.finished.connect(self._import_finished)
+        p.canceled.connect(worker.cancel_event.set)
+        worker.start()
+
+    def _import_progress(self, fraction: float, name: str):
+        self._progress.setLabelText(self._import_label.format(name))
+        self._progress.setValue(int(fraction * 1000))
+
+    def _import_finished(self):
+        worker, self._worker = self._worker, None
+        self._progress.reset()
+        self._progress.deleteLater()
+        if worker.cancel_event.is_set():
+            self._status("Cancelled.", 5000)
+        self._refresh_home()
+        show_errors(self, "Could not import", worker.errors)
+        self._after_import(worker.imported)
+        worker.deleteLater()
 
     # --- importing ----------------------------------------------------------
     def new_project(self):
@@ -724,37 +670,24 @@ class MainWindow(QMainWindow):
             self.import_boards(pictures, place=play_after)
         if not files:
             if not pictures:
-                self.statusBar().showMessage("No video or picture files found to import.")
+                self._status("No video or picture files found to import.")
             return
-        if self._worker is not None:
-            self.statusBar().showMessage("Already importing — please wait for it to finish.")
-            return
-
-        self.player.pause()
         # New clips also go into the project you're working in, if any.
-        on_player = self.stack.currentWidget() is self.player
-        self._import_project = self.scene_pid if on_player else self.home.current_project_id()
-        self._play_after = play_after
-        self._imported = []
-        self._import_errors = []
+        pid = self._current_project()
 
-        self._progress = QProgressDialog("Preparing…", "Cancel", 0, 1000, self)
-        self._progress.setWindowTitle("Importing clips")
-        self._progress.setWindowModality(Qt.WindowModality.WindowModal)
-        self._progress.setMinimumDuration(400)  # already-imported clips finish instantly
-        self._progress.setAutoClose(False)
-        self._progress.setAutoReset(False)
-        self._progress.setValue(0)
-
-        worker = ImportWorker(self.library, files, self)
-        worker.progress.connect(self._import_progress)
-        worker.clipReady.connect(self._import_clip_ready)
-        worker.clipFailed.connect(lambda name, msg: self._import_errors.append((name, msg)))
-        worker.cancelled.connect(lambda: self.statusBar().showMessage("Import cancelled."))
-        worker.finished.connect(self._import_finished)
-        self._progress.canceled.connect(worker.cancel_event.set)
-        self._worker = worker
-        worker.start()
+        def done(clips: list[ClipInfo]):
+            if not clips:
+                return
+            project = self.projects.get(pid) if pid else None
+            if project:
+                self.projects.add_clips(pid, [c.id for c in clips])
+                self._refresh_home()
+            if play_after:
+                self._show_opened(clips)
+            else:
+                where = f" into “{project.name}”" if project else ""
+                self._status(f"Imported {plural(len(clips), 'clip')}{where}.")
+        self._import(files, "Importing clips", "Preparing {} for frame stepping…", done)
 
     # --- boards ---------------------------------------------------------------
     def import_boards_dialog(self):
@@ -763,7 +696,7 @@ class MainWindow(QMainWindow):
         if not files:
             return
         imported = self.import_boards([Path(f) for f in files])
-        if imported and self.stack.currentWidget() is self.home:
+        if imported and not self.on_player:
             self.home.show_boards()  # show what was just imported
 
     def import_boards(self, files: list[Path], place: bool = False) -> list[BoardInfo]:
@@ -771,116 +704,51 @@ class MainWindow(QMainWindow):
         # empty views (e.g. pictures dropped on the player).
         imported: list[BoardInfo] = []
         errors: list[tuple[str, str]] = []
-        progress = None
-        if len(files) > 1:
-            progress = QProgressDialog("Importing boards…", "Cancel", 0, len(files), self)
-            progress.setWindowTitle("Importing boards")
-            progress.setWindowModality(Qt.WindowModality.WindowModal)
-            progress.setMinimumDuration(300)
+        progress = QProgressDialog("Importing boards…", "Cancel", 0, len(files), self)
+        progress.setWindowTitle("Importing boards")
+        progress.setWindowModality(Qt.WindowModality.WindowModal)
+        progress.setMinimumDuration(300)
         QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
         try:
             for k, path in enumerate(files):
-                if progress is not None:
-                    if progress.wasCanceled():
-                        break
-                    progress.setLabelText(f"Importing {path.name}…")
-                    progress.setValue(k)
+                if progress.wasCanceled():
+                    break
+                progress.setLabelText(f"Importing {path.name}…")
+                progress.setValue(k)
                 try:
                     imported.append(self.boards.import_board(path, fallback=read_picture))
                 except (ImportFailed, OSError) as e:
                     errors.append((path.name, str(e)))
         finally:
             QApplication.restoreOverrideCursor()
-            if progress is not None:
-                progress.reset()
-                progress.deleteLater()
+            progress.reset()
+            progress.deleteLater()
+        self._refresh_home()
+        show_errors(self, "Could not import", errors)
 
-        if self.stack.currentWidget() is self.home:
-            self.home.refresh()
-        if errors:
-            shown = errors[:5]
-            text = "\n\n".join(f"{name}:\n{msg}" for name, msg in shown)
-            if len(errors) > len(shown):
-                text += f"\n\n…and {len(errors) - len(shown)} more."
-            QMessageBox.warning(self, "Could not import", text)
-        if not imported:
-            return imported
-
-        placed = 0
-        on_player = self.stack.currentWidget() is self.player
-        if place and on_player and (self.scene_id or self.quick):
-            for board in imported:
-                slots = self.player.open_slots()
-                if not slots:
-                    break
-                self.player.load_board(board, self.player.active
-                                       if self.player.active in slots else slots[0])
-                placed += 1
-        if placed < len(imported):
-            self.statusBar().showMessage(
-                f"Imported {plural(len(imported), 'board')}. Add one to a scene with a view's +"
-                " (Boards tab).", 8000)
+        if place and self._scene_showing():
+            left = [b for b in imported if not self.player.load_in_empty(b)]
+        else:
+            left = imported
+        if left:
+            self._status(f"Imported {plural(len(imported), 'board')}. Add one to a scene with a "
+                         "view's + (Boards tab).", 8000)
         return imported
 
-    def _import_progress(self, fraction: float, label: str):
-        if self._progress:
-            self._progress.setLabelText(f"Preparing {label} for frame stepping…")
-            self._progress.setValue(int(fraction * 1000))
-
-    def _import_clip_ready(self, info: ClipInfo):
-        self._imported.append(info)
-        if self._import_project:
-            try:
-                self.projects.add_clips(self._import_project, [info.id])
-            except KeyError:
-                pass  # project deleted meanwhile
-
-    def _import_finished(self):
-        if self._progress:
-            self._progress.reset()
-            self._progress.deleteLater()
-            self._progress = None
-        if self._worker:
-            self._worker.deleteLater()
-            self._worker = None
-
-        if self.stack.currentWidget() is self.home:
-            self.home.refresh()
-
-        if self._import_errors:
-            shown = self._import_errors[:5]
-            text = "\n\n".join(f"{name}:\n{msg}" for name, msg in shown)
-            if len(self._import_errors) > len(shown):
-                text += f"\n\n…and {len(self._import_errors) - len(shown)} more."
-            QMessageBox.warning(self, "Could not import", text)
-
-        if not self._imported:
-            return
-        if self._play_after:
-            self._show_opened(self._imported)
-        else:
-            project = self.projects.get(self._import_project) if self._import_project else None
-            where = f" into “{project.name}”" if project else ""
-            self.statusBar().showMessage(f"Imported {plural(len(self._imported), 'clip')}{where}.")
+    def _scene_showing(self) -> bool:
+        return self.on_player and (self.quick or self.scene_id is not None)
 
     def _show_opened(self, clips: list[ClipInfo]):
         # After Open clip… or a drop on the player: fill the scene's empty
         # views if there are any, otherwise ask what to do with the clip.
-        on_player = self.stack.currentWidget() is self.player
-        if on_player and (self.scene_id or self.quick) and self.player.open_slots():
-            placed = 0
-            for info in clips:
-                slots = self.player.open_slots()
-                if not slots:
-                    break
-                self.player.load_clip(info, self.player.active if self.player.active in slots else slots[0])
-                placed += 1
-            if placed < len(clips) and self.scene_pid:
-                self.statusBar().showMessage(
-                    f"{plural(len(clips) - placed, 'clip')} added to the project's clips "
-                    "(no empty views left in this scene).")
-        else:
-            self._ask_open_clip(clips[0])
+        if self._scene_showing():
+            left = [c for c in clips if not self.player.load_in_empty(c)]
+            if len(left) < len(clips):
+                if left and self.scene_pid:
+                    self._status(f"{plural(len(left), 'clip')} added to the project's clips "
+                                 "(no empty views left in this scene).")
+                return
+        self._ask_open_clip(clips[0])
 
     # --- drag and drop ------------------------------------------------------
     def dragEnterEvent(self, event):
@@ -891,29 +759,22 @@ class MainWindow(QMainWindow):
         dropped = [Path(u.toLocalFile()) for u in event.mimeData().urls() if u.isLocalFile()]
         if dropped:
             # Dropped on the player: show it. Dropped on the library: just import.
-            self.import_paths(dropped, play_after=self.stack.currentWidget() is self.player)
+            self.import_paths(dropped, play_after=self.on_player)
 
     # --- drawings -----------------------------------------------------------
     def _undo_drawing(self):
         if not self.player.undo_drawing():
-            self.statusBar().showMessage("Nothing to undo.", 3000)
+            self._status("Nothing to undo.", 3000)
 
     def _redo_drawing(self):
         if not self.player.redo_drawing():
-            self.statusBar().showMessage("Nothing to redo.", 3000)
-
+            self._status("Nothing to redo.", 3000)
 
     def _clear_all_drawings(self):
         saved = self.player.saved_drawing_count()
-        if saved:
-            answer = QMessageBox.question(
-                self, "Clear All",
-                f"Remove all {plural(saved, 'drawing')} in this scene, on every frame?",
-                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
-                QMessageBox.StandardButton.Cancel)
-            if answer != QMessageBox.StandardButton.Yes:
-                return
-        self.player.clear_all_drawings()
+        if not saved or confirm(self, "Clear All",
+                                f"Remove all {plural(saved, 'drawing')} in this scene, on every frame?"):
+            self.player.clear_all_drawings()
 
     def _escape(self):
         # Esc: leave full screen; otherwise deselect the drawing, or put down the tool.
@@ -925,7 +786,7 @@ class MainWindow(QMainWindow):
     def _delete(self):
         # Edit > Delete (Delete key): the selected drawing in the player,
         # or the selection on the start screen.
-        if self.stack.currentWidget() is self.player:
+        if self.on_player:
             self.player.delete_selected_drawing()
         else:
             self.home.delete_selected()

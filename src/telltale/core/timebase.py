@@ -1,4 +1,4 @@
-# timebase.py
+# src/telltale/core/timebase.py
 # Frame-rate and time maths.
 #
 # Frame rates are kept as exact fractions (29.97 fps is really 30000/1001).
@@ -26,11 +26,6 @@ def snap_frame_rate(fps: float) -> Fraction:
         if abs(fps - n) / n < 0.01:
             return Fraction(n)
     return Fraction(fps).limit_denominator(1001)
-
-
-def parse_rate(text: str) -> Fraction:
-    # "30000/1001" or "50" -> Fraction
-    return Fraction(text)
 
 
 def format_rate(rate: Fraction) -> str:

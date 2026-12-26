@@ -1,4 +1,4 @@
-# layout_picker.py
+# src/telltale/ui/layout_picker.py
 # The split button's pop-up: a small grid to pick rows × columns, like
 # choosing a table size in a word processor. Up to 4 views in total, so
 # shapes like 1×2, 2×1 (stacked), 1×4, 4×1 and 2×2 can all be picked.
@@ -11,7 +11,7 @@ from PySide6.QtCore import QRectF, QSize, Qt, Signal
 from PySide6.QtGui import QColor, QPainter, QPen
 from PySide6.QtWidgets import QSizePolicy, QWidget
 
-from ..core.projects import MAX_CLIPS_PER_SCENE
+from ..core.projects import valid_layout
 from . import theme
 
 GRID = 4          # 4 × 4 cells shown
@@ -45,10 +45,6 @@ class LayoutPicker(QWidget):
         self.hover = None
         self.update()
 
-    @staticmethod
-    def allowed(rows: int, cols: int) -> bool:
-        return 1 <= rows and 1 <= cols and rows * cols <= MAX_CLIPS_PER_SCENE
-
     def _cell_rect(self, r: int, c: int) -> QRectF:
         return QRectF(PAD + c * (CELL + GAP), PAD + r * (CELL + GAP), CELL, CELL)
 
@@ -62,7 +58,7 @@ class LayoutPicker(QWidget):
 
     def mouseMoveEvent(self, event):
         cell = self.cell_at(event.position().x(), event.position().y())
-        self.hover = cell if cell and self.allowed(*cell) else None
+        self.hover = cell if cell and valid_layout(*cell) else None
         self.update()
 
     def leaveEvent(self, _event):
@@ -71,7 +67,7 @@ class LayoutPicker(QWidget):
 
     def mouseReleaseEvent(self, event):
         cell = self.cell_at(event.position().x(), event.position().y())
-        if cell and self.allowed(*cell):
+        if cell and valid_layout(*cell):
             self.chosen.emit(*cell)
 
     def paintEvent(self, _event):
@@ -83,7 +79,7 @@ class LayoutPicker(QWidget):
         for r in range(GRID):
             for c in range(GRID):
                 rect = self._cell_rect(r, c)
-                if not self.allowed(r + 1, c + 1):
+                if not valid_layout(r + 1, c + 1):
                     colour = BLOCKED
                 elif r < shown[0] and c < shown[1]:
                     colour = LIT

@@ -1,4 +1,4 @@
-# drawings.py
+# src/telltale/core/drawings.py
 # Drawings over the video: straight and bendy arrows, lines, circles/ellipses and freehand pen.
 
 # A drawing is stored in video-pixel coordinates (so it stays on the right spot when zooming or resizing) and is pinned to the frame it was drawn on.
@@ -11,12 +11,13 @@ from __future__ import annotations
 
 import math
 import uuid
-from dataclasses import dataclass, field, fields
+from dataclasses import dataclass, field
 from typing import Any, Optional
+
+from .record import from_known
 
 KINDS = ("arrow", "bendy", "line", "ellipse", "pen")
 STYLES = ("solid", "dashed")
-STYLED_KINDS = KINDS    # every kind can be solid or dashed
 ARROW_KINDS = ("arrow", "bendy")
 MIN_SIZE = 3.0          # video pixels; smaller strokes are taken as accidental clicks
 
@@ -45,9 +46,8 @@ class Drawing:
 
     @classmethod
     def from_dict(cls, d: dict[str, Any]) -> Optional["Drawing"]:
-        known = {f.name for f in fields(cls)}
         try:
-            drawing = cls(**{k: v for k, v in d.items() if k in known})
+            drawing = from_known(cls, d)
         except TypeError:
             return None
         if drawing.kind not in KINDS or len(drawing.points) < 2:
@@ -98,7 +98,7 @@ def build(kind: str, stroke: list[Point], frame: int, colour: str, width: float,
         mid = [(a[0] + b[0]) / 2, (a[1] + b[1]) / 2]
         pts = [list(a), mid, list(b)] if kind == "arrow" else [list(a), list(b)]
     return Drawing(kind, frame, [[float(x), float(y)] for x, y in pts], colour, float(width),
-                   style if (kind in STYLED_KINDS and style in STYLES) else "solid")
+                   style if style in STYLES else "solid")
 
 
 def simplify(points: list[Point], min_step: float) -> list[Point]:

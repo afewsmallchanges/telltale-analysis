@@ -1,4 +1,4 @@
-# icons.py
+# src/telltale/ui/icons.py
 # Loads the SVG icons in ui/icons/. Edit the SVGs to restyle buttons.
 #
 # The plain one-colour icons are drawn in INK (#e1e1e6, light grey, for the
@@ -30,7 +30,7 @@ def icon_path(name: str, on_video: bool = False) -> Path:
     folder = paths.data_dir() / "cache" / "icons" / t.name
     copy = folder / f"{name}.svg"
     text = original.read_text(encoding="utf-8")
-    recoloured = text.replace(INK, t.icon).replace(INK.upper(), t.icon)
+    recoloured = text.replace(INK, t.icon)
     try:
         if not copy.is_file() or copy.read_text(encoding="utf-8") != recoloured:
             folder.mkdir(parents=True, exist_ok=True)

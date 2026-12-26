@@ -1,12 +1,12 @@
-# side_panels.py
-# The player's side panels: Tools (left) and Clip Library (right).
+# src/telltale/ui/side_panels.py
+# The player's side panels: Tools (left) and Scenes (right).
 
 from __future__ import annotations
 
 from typing import Optional
 
 from PySide6.QtCore import QSize, Qt, Signal
-from PySide6.QtGui import QFont, QIcon
+from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QButtonGroup,
@@ -25,6 +25,7 @@ from PySide6.QtWidgets import (
 )
 
 from . import theme
+from .dialogs import menu_action
 from .icons import set_icon
 from .jog_wheel import JogWheel
 from .library_screen import add_tile_item, is_add_tile, scene_summary
@@ -47,13 +48,15 @@ DRAW_COLOURS = [  # swatches under the tools
     ("#ff3b30", "Red"), ("#ffd60a", "Yellow"), ("#34c759", "Green"),
     ("#0a84ff", "Blue"), ("#ffffff", "White"), ("#111111", "Black"),
 ]
-TOOLS = [  # (tool id, icon, tooltip)
-    ("line", "line", "Line — drag from one end to the other (laylines, start lines…)"),
-    ("arrow", "arrow", "Straight arrow — drag from the tail to the point"),
-    ("bendy", "bendy", "Bendy arrow — draw the path, as many bends as you like"),
-    ("ellipse", "ellipse", "Circle / ellipse — drag across it; hold Shift for a circle"),
-    ("pen", "pen", "Pen — draw freehand"),
+TOOLS = [  # (tool id = icon name, tooltip)
+    ("line", "Line — drag from one end to the other (laylines, start lines…)"),
+    ("arrow", "Straight arrow — drag from the tail to the point"),
+    ("bendy", "Bendy arrow — draw the path, as many bends as you like"),
+    ("ellipse", "Circle / ellipse — drag across it; hold Shift for a circle"),
+    ("pen", "Pen — draw freehand"),
 ]
+
+
 def segment_style(t: theme.Theme) -> str:
     return f"""
     QToolButton {{ border: 1px solid {t.border}; padding: 4px 0; background: {t.control}; }}
@@ -124,27 +127,20 @@ class ToolsPanel(QWidget):
         self.timer_tool.setCheckable(True)
         self.timer_tool.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
         self.timer_tool.setStyleSheet("QToolButton::menu-indicator { image: none; width: 0; }")
-        tf = QFont("monospace")
-        tf.setStyleHint(QFont.StyleHint.Monospace)
-        tf.setPointSize(9)
-        tf.setBold(True)
-        self.timer_tool.setFont(tf)
+        self.timer_tool.setFont(theme.mono_font(9, bold=True))
 
         self.tool_buttons: dict[str, QToolButton] = {}
-        for tool_id, icon_name, tip in TOOLS:
+        for tool_id, tip in TOOLS:
             b = square(tip)
             b.setCheckable(True)
-            set_icon(b, icon_name)
+            set_icon(b, tool_id)
             b.setIconSize(QSize(40, 40))
             b.clicked.connect(lambda checked, t=tool_id: self.set_tool(t if checked else None))
             self.tool_buttons[tool_id] = b
 
         grid = QGridLayout()
         grid.setSpacing(10)
-        order = [self.timer_tool, self.tool_buttons["line"],
-                 self.tool_buttons["arrow"], self.tool_buttons["bendy"],
-                 self.tool_buttons["ellipse"], self.tool_buttons["pen"]]
-        for i, b in enumerate(order):
+        for i, b in enumerate([self.timer_tool, *self.tool_buttons.values()]):
             grid.addWidget(b, i // 2, i % 2, Qt.AlignmentFlag.AlignCenter)
 
         modes, self.mode_buttons = _segmented(self, [
@@ -200,7 +196,6 @@ class ToolsPanel(QWidget):
         history.addWidget(self.undo_btn)
         history.addWidget(self.redo_btn)
 
-
         # Jog wheel
         self.jog = JogWheel()
 
@@ -247,6 +242,7 @@ class ToolsPanel(QWidget):
     def set_history(self, can_undo: bool, can_redo: bool):
         self.undo_btn.setEnabled(can_undo)
         self.redo_btn.setEnabled(can_redo)
+
 
 class ScenesPanel(QWidget):
     # The project's scenes. Click one to open it; the "+" tile at the end
@@ -342,9 +338,9 @@ class ScenesPanel(QWidget):
         menu = QMenu(self)
         if item is not None and not is_add_tile(item):
             sid = item.data(Qt.ItemDataRole.UserRole)
-            menu.addAction("Open").triggered.connect(lambda _c=False: self.sceneChosen.emit(sid))
-            menu.addAction("Rename…").triggered.connect(lambda _c=False: self.renameSceneRequested.emit(sid))
-            menu.addAction("Delete scene…").triggered.connect(lambda _c=False: self.deleteSceneRequested.emit(sid))
+            menu_action(menu, "Open", lambda: self.sceneChosen.emit(sid))
+            menu_action(menu, "Rename…", lambda: self.renameSceneRequested.emit(sid))
+            menu_action(menu, "Delete scene…", lambda: self.deleteSceneRequested.emit(sid))
             menu.addSeparator()
-        menu.addAction("New scene").triggered.connect(lambda _c=False: self.newSceneRequested.emit())
+        menu_action(menu, "New scene", self.newSceneRequested.emit)
         menu.exec(self.list.viewport().mapToGlobal(pos))

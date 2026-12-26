@@ -1,4 +1,4 @@
-# help_dialogs.py
+# src/telltale/ui/help_dialogs.py
 # Help menu: keyboard shortcuts, the tutorial, and About.
 #
 # Shortcuts lists only keys (and key + mouse combinations), in tabs. How
@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import re
+import sys
 from html import escape
 from importlib import metadata
 
@@ -184,8 +185,7 @@ while, right-click it → <b>Unload</b>: its frames are deleted, but the project
 scenes, sync, zoom, drawings and thumbnails are all kept.</p>
 <p>Right-click → <b>Load</b> (or open one of its scenes) re-imports the frames from
 the original videos. If a video has moved, you'll be asked to find it.</p>
-<p>Clips shared with another loaded project keep their frames. Single clips can be
-unloaded and loaded the same way: right-click them in All clips.</p>
+<p>Clips shared with another loaded project keep their frames.</p>
 """),
 ]
 
@@ -197,8 +197,24 @@ def app_version() -> str:
         return "development"
 
 
+# On a Mac, keys are shown the Mac way (Qt already maps Ctrl to ⌘ and Alt to ⌥).
+MAC_KEYS = [
+    ("[Delete] or [Backspace]", "[⌫]"), ("[Delete]", "[⌫]"),
+    ("[F11], or [F] in the player", "[⌃⌘F], or [F] in the player"),
+    ("Ctrl+", "⌘"), ("Alt+", "⌥"), ("Shift+", "⇧"), ("[Shift]", "[⇧]"),
+]
+
+
+def _platform_keys(keys: str) -> str:
+    if sys.platform == "darwin":
+        for pc, mac in MAC_KEYS:
+            keys = keys.replace(pc, mac)
+    return keys
+
+
 def _keys_html(keys: str) -> str:
     # "[Ctrl+Z] or [Ctrl+Y]": each [..] as a small grey key cap.
+    keys = _platform_keys(keys)
     t = theme.current()
     cap = (f"<span style='background-color:{t.control}; color:{t.text};'>"
            "&nbsp;{}&nbsp;</span>")

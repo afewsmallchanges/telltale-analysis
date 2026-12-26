@@ -1,4 +1,4 @@
-# library_screen.py
+# src/telltale/ui/library_screen.py
 # The start screen. Left: "All clips", "Boards", then each project. Right:
 # for a project, its Scenes and Clips tabs; for All clips, every imported
 # clip; for Boards, every imported picture or diagram.
@@ -13,7 +13,7 @@
 
 from __future__ import annotations
 
-from typing import Callable, Optional
+from typing import Optional
 
 from PySide6.QtCore import QPointF, QRectF, QSize, Qt, Signal
 from PySide6.QtGui import QColor, QIcon, QPainter, QPen, QPixmap
@@ -22,7 +22,6 @@ from PySide6.QtWidgets import (
     QDialog,
     QDialogButtonBox,
     QHBoxLayout,
-    QInputDialog,
     QLabel,
     QLineEdit,
     QListView,
@@ -43,8 +42,9 @@ from ..core import timebase
 from ..core.boards import BoardInfo, BoardLibrary
 from ..core.clip import ClipInfo
 from ..core.library import Library
-from ..core.projects import DEFAULT_LAYOUTS, MAX_CLIPS_PER_SCENE, Project, ProjectStore, Scene
+from ..core.projects import MAX_CLIPS_PER_SCENE, Project, ProjectStore, Scene
 from . import theme
+from .dialogs import ask_name, confirm, menu_action
 from .icons import icon
 
 ALL_CLIPS = "__all__"           # sidebar entry id for "All clips"
@@ -86,14 +86,9 @@ def scene_summary(scene: Scene) -> str:
     return " · ".join(parts)
 
 
-def scene_items(scene: Scene, clips: dict[str, ClipInfo],
-                boards: Optional[dict[str, BoardInfo]] = None) -> list:
+def scene_items(scene: Scene, items: dict[str, ClipInfo | BoardInfo]) -> list:
     # What each of the scene's views shows: ClipInfo, BoardInfo or None.
-    boards = boards or {}
-    return [None if slot is None
-            else boards.get(slot.board_id) if slot.is_board
-            else clips.get(slot.clip_id)
-            for slot in scene.slots]
+    return [items.get(item_id) for item_id in scene.item_ids()]
 
 
 # --- thumbnails -------------------------------------------------------------
@@ -115,21 +110,20 @@ def thumb_icon(clip) -> QIcon:
     return icon
 
 
-def scene_icon(clips: list, rows: int = 0, cols: int = 0) -> QIcon:
+def scene_icon(scene: Scene, items: dict[str, ClipInfo | BoardInfo]) -> QIcon:
     # A scene's thumbnail: its clips' (or boards') pictures laid out like its
     # views (rows × cols), with "+" for empty views.
+    rows, cols = scene.rows, scene.cols
     w, h = THUMB_SIZE.width() * 2, THUMB_SIZE.height() * 2  # drawn at 2x for sharpness
     t = theme.current()
     pm = QPixmap(w, h)
     pm.fill(QColor(t.video_bg))  # like the views in the player
     p = QPainter(pm)
     p.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
-    if rows * cols != len(clips) or not clips:
-        rows, cols = DEFAULT_LAYOUTS[max(1, min(4, len(clips)))]
-    for i, clip in enumerate(clips[:rows * cols]):
+    for i, item in enumerate(scene_items(scene, items)):
         r, c = divmod(i, cols)
         cell = QRectF(c * w / cols + 2, r * h / rows + 2, w / cols - 4, h / rows - 4)
-        thumb = QPixmap(str(clip.thumb_path)) if clip else QPixmap()
+        thumb = QPixmap(str(item.thumb_path)) if item else QPixmap()
         if not thumb.isNull():
             scaled = thumb.scaled(int(cell.width()), int(cell.height()),
                                   Qt.AspectRatioMode.KeepAspectRatio,
@@ -148,9 +142,6 @@ def scene_icon(clips: list, rows: int = 0, cols: int = 0) -> QIcon:
 
 
 # --- grids, with a "+" tile ---------------------------------------------------
-
-ADD_ID = "__add__"   # ROLE_ID of a grid's "+" tile
-
 
 def add_tile_icon(size: QSize) -> QIcon:
     # A dashed box with a "+", like an empty view in the player.
@@ -175,9 +166,9 @@ def add_tile_icon(size: QSize) -> QIcon:
 
 
 def add_tile_item(icon_size: QSize, text: str, tip: str = "") -> QListWidgetItem:
-    # The "+" tile: last in a grid, can't be selected; clicking it adds.
+    # The "+" tile: last in a grid, can't be selected; clicking it adds. It
+    # has no ROLE_ID, unlike the others.
     item = QListWidgetItem(add_tile_icon(icon_size), text)
-    item.setData(ROLE_ID, ADD_ID)
     item.setFlags(Qt.ItemFlag.ItemIsEnabled)
     item.setForeground(QColor(theme.current().add))
     item.setToolTip(tip)
@@ -185,14 +176,16 @@ def add_tile_item(icon_size: QSize, text: str, tip: str = "") -> QListWidgetItem
 
 
 def is_add_tile(item: Optional[QListWidgetItem]) -> bool:
-    return item is not None and item.data(ROLE_ID) == ADD_ID
+    return item is not None and item.data(ROLE_ID) is None
 
 
 class TileGrid(QListWidget):
-    # Thumbnail grid. It can end with a "+" tile that does the page's main
-    # "add" action (import clips, import boards, new scene).
-    opened = Signal(object)   # an item (not the "+") was double-clicked / Enter
-    addClicked = Signal()     # the "+" tile was clicked
+    # Thumbnail grid of records (clips, boards or scenes); a subclass says how
+    # each looks. It can end with a "+" tile that does the page's main "add"
+    # action (import clips, import boards, new scene).
+    opened = Signal(object)         # a record was double-clicked / Enter
+    addClicked = Signal()           # the "+" tile was clicked
+    menuRequested = Signal(object)  # right-click (global position)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -205,180 +198,107 @@ class TileGrid(QListWidget):
         self.setUniformItemSizes(True)
         self.setTextElideMode(Qt.TextElideMode.ElideMiddle)
         self.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
-        self._add: Optional[tuple[str, str]] = None
-        self.itemActivated.connect(lambda item: None if is_add_tile(item) else self.opened.emit(item))
+        self._records: dict[str, ClipInfo | BoardInfo | Scene] = {}
+        self.itemActivated.connect(
+            lambda item: is_add_tile(item) or self.opened.emit(self._records[item.data(ROLE_ID)]))
         self.itemClicked.connect(lambda item: is_add_tile(item) and self.addClicked.emit())
 
-    def set_add_tile(self, text: Optional[str], tip: str = ""):
-        # Show a "+" tile labelled `text` at the end (None: no tile).
-        self._add = (text, tip) if text else None
-        self._place_add_tile()
+    def tile(self, record) -> tuple[QIcon, str, str]:
+        # A record's thumbnail, text and tooltip.
+        raise NotImplementedError
 
-    def _place_add_tile(self):
-        for i in range(self.count() - 1, -1, -1):
-            if is_add_tile(self.item(i)):
-                self.takeItem(i)
-        if self._add is not None:
-            self.addItem(add_tile_item(self.iconSize(), *self._add))
+    def show_records(self, records: list, add: Optional[tuple[str, str]] = None):
+        # `add`: the "+" tile's text and tooltip (None: no tile).
+        keep = {r.id for r in self.selected()}
+        self.clear()
+        self._records = {r.id: r for r in records}
+        for r in records:
+            picture, text, tip = self.tile(r)
+            item = QListWidgetItem(picture, text)
+            item.setData(ROLE_ID, r.id)
+            item.setToolTip(tip)
+            self.addItem(item)
+            item.setSelected(r.id in keep)
+        if add:
+            self.addItem(add_tile_item(self.iconSize(), *add))
 
     def itemAt(self, pos):
         # Right-click menus treat the "+" tile as empty space.
         item = super().itemAt(pos)
         return None if is_add_tile(item) else item
 
-    def real_items(self) -> list[QListWidgetItem]:
-        return [self.item(i) for i in range(self.count()) if not is_add_tile(self.item(i))]
+    def contextMenuEvent(self, event):
+        item = self.itemAt(event.pos())
+        if item and not item.isSelected():
+            self.clearSelection()
+            item.setSelected(True)
+        self.menuRequested.emit(event.globalPos())
 
-    def _selected(self) -> list[QListWidgetItem]:
-        # In grid order, not click order.
-        return [it for it in self.real_items() if it.isSelected() and not it.isHidden()]
+    def _tiles(self) -> list[QListWidgetItem]:
+        items = (self.item(i) for i in range(self.count()))
+        return [it for it in items if not is_add_tile(it)]
 
-    def _filter_by(self, text: str, name_of: Callable[[QListWidgetItem], str]):
-        text = text.casefold().strip()
-        for item in self.real_items():
-            item.setHidden(bool(text) and text not in name_of(item).casefold())
-
-
-# --- clip grid --------------------------------------------------------------
-
-class ClipGrid(TileGrid):
-    # Thumbnail grid of clips. Used on the start screen and in "Add from library".
-
-    def __init__(self, parent=None):
-        super().__init__(parent)
-        self._clips: dict[str, ClipInfo] = {}
-
-    def set_clips(self, clips: list[ClipInfo]):
-        keep = {c.id for c in self.selected_clips()}
-        self.clear()
-        self._clips = {c.id: c for c in clips}
-        for c in clips:
-            details = (f"{format_duration(c.duration)} · {c.width}×{c.height} · "
-                       f"{timebase.format_rate(c.rate)} fps")
-            loaded = c.has_frames
-            shown = details if loaded else f"{format_duration(c.duration)} · not loaded"
-            item = QListWidgetItem(thumb_icon(c), f"{c.name}\n{shown}")
-            item.setData(ROLE_ID, c.id)
-            item.setToolTip(
-                f"<b>{c.name}</b><br>{details}<br>{plural(c.frame_count, 'frame')}"
-                f"{'' if c.has_audio else ' · no audio'}<br>"
-                f"Imported {c.imported_at[:16].replace('T', ' ')}<br>"
-                f"Original: {c.source}"
-                + ("" if loaded else "<br><i>Not loaded: its frames were deleted when its "
-                   "project was unloaded. Opening it re-imports them from the original.</i>")
-            )
-            self.addItem(item)
-            if c.id in keep:
-                item.setSelected(True)
-        self._place_add_tile()
-
-    def clip_for(self, item: QListWidgetItem) -> ClipInfo:
-        return self._clips[item.data(ROLE_ID)]
-
-    def selected_clips(self) -> list[ClipInfo]:
-        return [self.clip_for(it) for it in self._selected()]
-
-    def selected_items(self) -> list:
-        return self.selected_clips()
+    def selected(self) -> list:
+        # The selected records, in grid order (not click order).
+        return [self._records[it.data(ROLE_ID)] for it in self._tiles()
+                if it.isSelected() and not it.isHidden()]
 
     def filter(self, text: str):
-        self._filter_by(text, lambda item: self.clip_for(item).name)
+        text = text.casefold().strip()
+        for it in self._tiles():
+            it.setHidden(text not in self._records[it.data(ROLE_ID)].name.casefold())
+
+
+class ClipGrid(TileGrid):
+    def tile(self, c: ClipInfo):
+        length = format_duration(c.duration)
+        details = f"{length} · {c.width}×{c.height} · {timebase.format_rate(c.rate)} fps"
+        loaded = c.has_frames
+        return thumb_icon(c), f"{c.name}\n{details if loaded else f'{length} · not loaded'}", (
+            f"<b>{c.name}</b><br>{details}<br>{plural(c.frame_count, 'frame')}"
+            f"{'' if c.has_audio else ' · no audio'}<br>"
+            f"Imported {c.imported_at[:16].replace('T', ' ')}<br>"
+            f"Original: {c.source}"
+            + ("" if loaded else "<br><i>Not loaded: its frames were deleted when its "
+               "project was unloaded. Opening it re-imports them from the original.</i>"))
 
 
 class BoardGrid(TileGrid):
-    # Thumbnail grid of boards (pictures and diagrams).
+    def tile(self, b: BoardInfo):
+        return thumb_icon(b), f"{b.name}\n{b.width}×{b.height} · board", (
+            f"<b>{b.name}</b><br>{b.width}×{b.height} picture<br>"
+            f"Imported {b.imported_at[:16].replace('T', ' ')}<br>"
+            f"Original: {b.source}")
 
+
+class SceneGrid(TileGrid):
     def __init__(self, parent=None):
         super().__init__(parent)
-        self._boards: dict[str, BoardInfo] = {}
+        self.items: dict[str, ClipInfo | BoardInfo] = {}   # the libraries, by id
 
-    def set_boards(self, boards: list[BoardInfo]):
-        keep = {b.id for b in self.selected_boards()}
-        self.clear()
-        self._boards = {b.id: b for b in boards}
-        for b in boards:
-            item = QListWidgetItem(thumb_icon(b), f"{b.name}\n{b.width}×{b.height} · board")
-            item.setData(ROLE_ID, b.id)
-            item.setToolTip(f"<b>{b.name}</b><br>{b.width}×{b.height} picture<br>"
-                            f"Imported {b.imported_at[:16].replace('T', ' ')}<br>"
-                            f"Original: {b.source}")
-            self.addItem(item)
-            if b.id in keep:
-                item.setSelected(True)
-        self._place_add_tile()
-
-    def board_for(self, item: QListWidgetItem) -> BoardInfo:
-        return self._boards[item.data(ROLE_ID)]
-
-    def selected_boards(self) -> list[BoardInfo]:
-        return [self.board_for(it) for it in self._selected()]
-
-    def selected_items(self) -> list:
-        return self.selected_boards()
-
-    def filter(self, text: str):
-        self._filter_by(text, lambda item: self.board_for(item).name)
-
-
-def _menu_action(menu: QMenu, text: str, slot: Callable[[], object], enabled: bool = True):
-    a = menu.addAction(text)
-    a.setEnabled(enabled)
-    a.triggered.connect(lambda _checked=False: slot())
-    return a
+    def tile(self, s: Scene):
+        names = ", ".join(x.name for x in scene_items(s, self.items) if x) or "no clips yet"
+        return scene_icon(s, self.items), f"{s.name}\n{scene_summary(s)}", (
+            f"<b>{s.name}</b><br>{names}<br>Double-click to open")
 
 
 # --- start screen -----------------------------------------------------------
 
-SCENES_TAB, CLIPS_TAB = 0, 1
-
-
-class SceneGrid(TileGrid):
-    # Thumbnail grid of a project's scenes.
-
-    def __init__(self, parent=None):
-        super().__init__(parent)
-        self._scenes: dict[str, Scene] = {}
-
-    def set_scenes(self, scenes: list[Scene], clips: dict[str, ClipInfo],
-                   boards: Optional[dict[str, BoardInfo]] = None):
-        keep = {s.id for s in self.selected_scenes()}
-        self.clear()
-        self._scenes = {s.id: s for s in scenes}
-        for s in scenes:
-            in_view = scene_items(s, clips, boards)
-            item = QListWidgetItem(scene_icon(in_view, s.rows, s.cols), f"{s.name}\n{scene_summary(s)}")
-            item.setData(ROLE_ID, s.id)
-            names = ", ".join(c.name for c in in_view if c) or "no clips yet"
-            item.setToolTip(f"<b>{s.name}</b><br>{names}<br>Double-click to open")
-            self.addItem(item)
-            if s.id in keep:
-                item.setSelected(True)
-        self._place_add_tile()
-
-    def scene_for(self, item: QListWidgetItem) -> Scene:
-        return self._scenes[item.data(ROLE_ID)]
-
-    def selected_scenes(self) -> list[Scene]:
-        return [self.scene_for(it) for it in self._selected()]
-
-    def filter(self, text: str):
-        self._filter_by(text, lambda item: self.scene_for(item).name)
+SCENES_TAB, CLIPS_TAB, BOARDS_TAB = range(3)
 
 
 class LibraryScreen(QWidget):
     # What happens when a clip is opened is decided by the main window
     # (new project / new scene / quick view), so most actions are signals.
     openClip = Signal(object)                # ClipInfo double-clicked or Open
-    quickView = Signal(object)               # ClipInfo
+    quickView = Signal(object)               # ClipInfo or BoardInfo
     newProjectFromClips = Signal(list)       # [ClipInfo]
     newSceneFromClips = Signal(str, list)    # project id, [ClipInfo]
     openScene = Signal(str, str)             # project id, scene id
     newSceneRequested = Signal(str)          # project id
     importRequested = Signal()
     importBoardsRequested = Signal()
-    openBoard = Signal(object)               # BoardInfo double-clicked or Open
-    clipsDeleted = Signal(list)              # clip ids about to be deleted
-    boardsDeleted = Signal(list)             # board ids about to be deleted
+    itemsDeleted = Signal(list)              # clip or board ids about to be deleted
     entryChanged = Signal()                  # a different project / All clips / Boards / tab
     loadProjectRequested = Signal(str)       # project id
     unloadProjectRequested = Signal(str)     # project id
@@ -389,7 +309,7 @@ class LibraryScreen(QWidget):
         self.library = library
         self.projects = projects
         self.boards = boards
-        self._entry: str = str(settings.ui_value("library/entry", ALL_CLIPS) or ALL_CLIPS)
+        self._entry: str = settings.ui_value("library/entry", ALL_CLIPS)
         self._all: list[ClipInfo] = []
         self._boards: list[BoardInfo] = []
         self._project_list: list[Project] = []
@@ -445,48 +365,26 @@ class LibraryScreen(QWidget):
                   self.open_btn):
             top.addWidget(b)
 
-        # Scenes tab
+        # A project has Scenes | Clips; All clips and Boards show just their
+        # own tab, with the tab bar hidden.
         self.scene_grid = SceneGrid()
-        self.scene_grid.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
-        self.scene_grid.customContextMenuRequested.connect(self._scene_menu)
-        self.scene_grid.opened.connect(
-            lambda item: self.openScene.emit(self._entry, self.scene_grid.scene_for(item).id))
+        self.scene_grid.opened.connect(lambda scene: self.openScene.emit(self._entry, scene.id))
         self.scene_grid.addClicked.connect(self._new_scene_clicked)
-        self.scene_grid.itemSelectionChanged.connect(self._update_buttons)
-
-        # Clips tab
+        self.scene_grid.menuRequested.connect(self._scene_menu)
         self.grid = ClipGrid()
-        self.grid.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
-        self.grid.customContextMenuRequested.connect(self._grid_menu)
-        self.grid.opened.connect(lambda item: self.openClip.emit(self.grid.clip_for(item)))
-        self.grid.addClicked.connect(lambda: self.importRequested.emit())
-        self.grid.itemSelectionChanged.connect(self._update_buttons)
+        self.grid.opened.connect(self.openClip.emit)
+        self.grid.addClicked.connect(self.importRequested.emit)
+        self.grid.menuRequested.connect(self._grid_menu)
+        self.board_grid = BoardGrid()
+        self.board_grid.opened.connect(self.quickView.emit)
+        self.board_grid.addClicked.connect(self.importBoardsRequested.emit)
+        self.board_grid.menuRequested.connect(self._board_menu)
 
         self.tabs = QTabWidget()
-        self.tabs.addTab(self.scene_grid, "Scenes")
-        self.tabs.addTab(self.grid, "Clips")
+        for grid, label in ((self.scene_grid, "Scenes"), (self.grid, "Clips"), (self.board_grid, "Boards")):
+            grid.itemSelectionChanged.connect(self._update_buttons)
+            self.tabs.addTab(grid, label)
         self.tabs.currentChanged.connect(lambda _i: self._tab_changed())
-
-        # Boards (shown instead of the tabs when "Boards" is chosen)
-        self.board_grid = BoardGrid()
-        self.board_grid.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
-        self.board_grid.customContextMenuRequested.connect(self._board_menu)
-        self.board_grid.opened.connect(lambda item: self.openBoard.emit(self.board_grid.board_for(item)))
-        self.board_grid.addClicked.connect(lambda: self.importBoardsRequested.emit())
-        self.board_grid.itemSelectionChanged.connect(self._update_buttons)
-        self.board_grid.set_add_tile(
-            "Import boards…",
-            "Boards are pictures or diagrams — a course map, a start-line plan, a rules\n"
-            "diagram — that you can put in a scene and draw on.\n"
-            "You can also drag picture files onto the window.")
-        # In a tab widget like the clips (tab bar hidden), so both pages look the same.
-        self.board_tabs = QTabWidget()
-        self.board_tabs.addTab(self.board_grid, "Boards")
-        self.board_tabs.tabBar().setVisible(False)
-
-        self.body = QStackedWidget()
-        self.body.addWidget(self.tabs)
-        self.body.addWidget(self.board_tabs)
 
         # Shown above the tabs for an unloaded project.
         self.unloaded_bar = QWidget()
@@ -518,7 +416,7 @@ class LibraryScreen(QWidget):
         right_layout.setContentsMargins(4, 8, 8, 8)
         right_layout.addLayout(top)
         right_layout.addWidget(self.unloaded_bar)
-        right_layout.addWidget(self.body, 1)
+        right_layout.addWidget(self.tabs, 1)
         right_layout.addWidget(self.footer)
 
         split = QSplitter()
@@ -554,21 +452,16 @@ class LibraryScreen(QWidget):
         return p.name if p else "All clips"
 
     def on_scenes_tab(self) -> bool:
-        return self.current_project() is not None and self.tabs.currentIndex() == SCENES_TAB
-
-    def can_rename(self) -> bool:
-        # Edit > Rename: a project, or (in Boards) the selected board.
-        return self.current_project_id() is not None or (
-            self.on_boards() and bool(self.board_grid.selected_boards()))
+        return self.tabs.currentIndex() == SCENES_TAB
 
     def show_boards(self):
         self._set_entry(BOARDS)
         self.refresh()
 
-    def select_project(self, pid: str, tab: int = SCENES_TAB):
+    def select_project(self, pid: str):
         self._set_entry(pid)
         self.refresh()
-        self.tabs.setCurrentIndex(tab)
+        self.tabs.setCurrentIndex(SCENES_TAB)
 
     # --- refreshing ---------------------------------------------------------
     def refresh(self):
@@ -644,10 +537,9 @@ class LibraryScreen(QWidget):
             return
         self._set_entry(item.data(ROLE_ID))
         self.search.clear()
-        self.tabs.blockSignals(True)
-        self.tabs.setCurrentIndex(SCENES_TAB if self.current_project_id() else CLIPS_TAB)
-        self.tabs.blockSignals(False)
         self._show_entry()
+        if self.current_project():
+            self.tabs.setCurrentIndex(SCENES_TAB)
 
     def _set_entry(self, entry: str):
         # Which collection is shown; remembered for next time.
@@ -656,39 +548,43 @@ class LibraryScreen(QWidget):
 
     def _show_entry(self):
         project = self.current_project()
-        by_id = {c.id: c for c in self._all}
-        boards_by_id = {b.id: b for b in self._boards}
-        boards = self.on_boards()
-        self.body.setCurrentWidget(self.board_tabs if boards else self.tabs)
-        if boards:
-            shown = list(reversed(self._boards))  # newest first
-            self.board_grid.set_boards(shown)
-            self.footer.setText(f"{plural(len(shown), 'board')} · "
-                                f"{format_bytes(self.boards.total_size(shown))}")
+        items = {x.id: x for x in self._all + self._boards}
         if project:
-            clips = [by_id[cid] for cid in project.clip_ids if cid in by_id]
-            self.scene_grid.set_add_tile("New scene", "A scene shows up to 4 clips side by side")
-            self.scene_grid.set_scenes(project.scenes, by_id, boards_by_id)
-            self.grid.set_add_tile(
-                "Import clips…",
-                f"Import videos into “{project.name}”. You can also drag videos onto the "
-                "window,\nor use Add from library… for clips you've already imported.")
-            self.footer.setText(
-                f"{plural(len(project.scenes), 'scene')} · {plural(len(clips), 'clip')} · "
-                f"{format_bytes(self.library.total_size(clips))}"
-                + (" · unloaded" if project.unloaded else ""))
+            tabs = (SCENES_TAB, CLIPS_TAB)
+            clips = [items[cid] for cid in project.clip_ids if cid in items]
+            tip = (f"Import videos into “{project.name}”. You can also drag videos onto the "
+                   "window,\nor use Add from library… for clips you've already imported.")
+            footer = (f"{plural(len(project.scenes), 'scene')} · {plural(len(clips), 'clip')} · "
+                      f"{format_bytes(self.library.total_size(clips))}"
+                      + (" · unloaded" if project.unloaded else ""))
+            self.scene_grid.items = items
+            self.scene_grid.show_records(project.scenes, add=(
+                "New scene", "A scene shows up to 4 clips side by side"))
         else:
-            clips = list(reversed(self._all))  # newest first
-            self.scene_grid.set_add_tile(None)
-            self.scene_grid.set_scenes([], by_id)
-            self.grid.set_add_tile("Import clips…", "You can also drag videos onto the window")
-            if not boards:
-                self.footer.setText(
-                    f"{plural(len(clips), 'clip')} · {format_bytes(self.library.total_size(clips))}")
-            if self.tabs.currentIndex() != CLIPS_TAB:
-                self.tabs.blockSignals(True)
-                self.tabs.setCurrentIndex(CLIPS_TAB)
-                self.tabs.blockSignals(False)
+            tabs = (BOARDS_TAB,) if self.on_boards() else (CLIPS_TAB,)
+            clips = self._all[::-1]  # newest first
+            tip = "You can also drag videos onto the window"
+            footer = (f"{plural(len(self._boards), 'board')} · {format_bytes(self.boards.total_size(self._boards))}"
+                      if self.on_boards() else
+                      f"{plural(len(clips), 'clip')} · {format_bytes(self.library.total_size(clips))}")
+            self.scene_grid.show_records([])
+        self.grid.show_records(clips, add=("Import clips…", tip))
+        self.board_grid.show_records(self._boards[::-1], add=(
+            "Import boards…",
+            "Boards are pictures or diagrams — a course map, a start-line plan, a rules\n"
+            "diagram — that you can put in a scene and draw on.\n"
+            "You can also drag picture files onto the window."))
+        self.title.setText(self.entry_title())
+        self.footer.setText(footer)
+
+        # Move to a tab of this entry before hiding the others.
+        self.tabs.setTabVisible(tabs[0], True)
+        if self.tabs.currentIndex() not in tabs:
+            self.tabs.setCurrentIndex(tabs[0])
+        for i in range(self.tabs.count()):
+            self.tabs.setTabVisible(i, i in tabs)
+        self.tabs.tabBar().setVisible(project is not None)
+
         unloaded = project is not None and project.unloaded
         if unloaded:
             missing = sum(1 for c in clips if not c.has_frames)
@@ -699,22 +595,16 @@ class LibraryScreen(QWidget):
                    "before opening its scenes." if missing else
                    "Its clips are all still loaded for other projects, so loading is instant."))
         self.unloaded_bar.setVisible(unloaded)
-        self.tabs.setTabVisible(SCENES_TAB, project is not None)
-        self.tabs.tabBar().setVisible(project is not None)
-        self.title.setText(self.entry_title())
-        self.grid.set_clips(clips)
         self._filter(self.search.text())
-        self._update_buttons()
-        self.entryChanged.emit()
+        self._tab_changed()
 
     def _tab_changed(self):
         self._update_buttons()
         self.entryChanged.emit()
 
     def _filter(self, text: str):
-        self.grid.filter(text)
-        self.scene_grid.filter(text)
-        self.board_grid.filter(text)
+        for grid in (self.scene_grid, self.grid, self.board_grid):
+            grid.filter(text)
 
     def _update_buttons(self):
         project = self.current_project()
@@ -724,37 +614,25 @@ class LibraryScreen(QWidget):
         self.import_btn.setVisible(not scenes and not boards)
         self.import_boards_btn.setVisible(boards)
         self.add_btn.setVisible(project is not None and not scenes)
-        selected = (self.board_grid.selected_boards() if boards
-                    else self.scene_grid.selected_scenes() if scenes
-                    else self.grid.selected_clips())
-        self.open_btn.setEnabled(bool(selected))
+        self.open_btn.setEnabled(bool(self._selected()))
         self.open_btn.setToolTip("Look at the board and draw on it (not saved)" if boards else "")
 
     # --- opening ------------------------------------------------------------
+    def _selected(self) -> list:
+        # What's selected on the page being shown.
+        return self.tabs.currentWidget().selected()
+
     def open_selected(self):
-        if self.on_boards():
-            boards = self.board_grid.selected_boards()
-            if boards:
-                self.openBoard.emit(boards[0])
-        elif self.on_scenes_tab():
-            scenes = self.scene_grid.selected_scenes()
-            if scenes:
-                self.openScene.emit(self._entry, scenes[0].id)
-        else:
-            clips = self.grid.selected_clips()
-            if clips:
-                self.openClip.emit(clips[0])
+        selected = self._selected()
+        if selected:
+            self.tabs.currentWidget().opened.emit(selected[0])
 
     def _new_scene_clicked(self):
-        pid = self.current_project_id()
-        if pid:
-            self.newSceneRequested.emit(pid)
+        self.newSceneRequested.emit(self._entry)
 
     def select_all(self):
-        grid = (self.board_grid if self.on_boards()
-                else self.scene_grid if self.on_scenes_tab() else self.grid)
-        grid.setFocus()
-        grid.selectAll()
+        self.tabs.currentWidget().setFocus()
+        self.tabs.currentWidget().selectAll()
 
     # --- clip actions -------------------------------------------------------
     def add_to_project(self, clips: list[ClipInfo], pid: str):
@@ -774,14 +652,10 @@ class LibraryScreen(QWidget):
         used = self.projects.scenes_using(pid, ids)
         if used:
             what = f"“{clips[0].name}”" if len(clips) == 1 else plural(len(clips), "clip")
-            answer = QMessageBox.question(
-                self, "Remove from project",
-                f"Remove {what} from this project?\n\n"
-                f"It's also taken out of: {', '.join(s.name for s in used)}.\n"
-                "The clip stays in the library (All clips).",
-                QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
-                QMessageBox.StandardButton.Cancel)
-            if answer != QMessageBox.StandardButton.Yes:
+            if not confirm(self, "Remove from project",
+                           f"Remove {what} from this project?\n\n"
+                           f"It's also taken out of: {', '.join(s.name for s in used)}.\n"
+                           "The clip stays in the library (All clips)."):
                 return
         self.projects.remove_clips(pid, ids)
         self.refresh()
@@ -796,14 +670,10 @@ class LibraryScreen(QWidget):
                 "The original video files are not touched, so you can import them again later.")
         if used_in:
             text += "\n\nAlso removes from: " + ", ".join(used_in)
-        answer = QMessageBox.question(
-            self, "Delete from library", text,
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
-            QMessageBox.StandardButton.Cancel)
-        if answer != QMessageBox.StandardButton.Yes:
+        if not confirm(self, "Delete from library", text):
             return
         ids = [c.id for c in clips]
-        self.clipsDeleted.emit(ids)  # lets the player let go of them first
+        self.itemsDeleted.emit(ids)  # lets the player let go of them first
         for cid in ids:
             self.projects.forget_clip(cid)
             self.library.remove(cid)
@@ -820,51 +690,43 @@ class LibraryScreen(QWidget):
                 "Every imported clip is already in this project." if self._all
                 else "The library is empty. Import some clips first.")
             return
-        dialog = AddClipsDialog(project.name, available, self)
+        dialog = PickerDialog(
+            f"Add clips to “{project.name}”",
+            "Select one or more clips (Ctrl+click or Shift+click for several).",
+            [("Full library", ClipGrid(), available, "")], several=True, parent=self)
         if dialog.exec() and dialog.chosen:
             self.add_to_project(dialog.chosen, project.id)
 
     # --- Edit menu ----------------------------------------------------------
     def rename_selected(self):
+        selected = self._selected()
         if self.on_boards():
-            boards = self.board_grid.selected_boards()
-            if boards:
-                self.rename_board(boards[0].id)
-            return
-        if self.on_scenes_tab() and not self.sidebar.hasFocus():
-            scenes = self.scene_grid.selected_scenes()
-            if scenes:
-                self.rename_scene(scenes[0].id)
-                return
-        self.rename_project()
+            if selected:
+                self.rename_board(selected[0])
+        elif self.on_scenes_tab() and selected and not self.sidebar.hasFocus():
+            self.rename_scene(self._entry, selected[0].id)
+        else:
+            self.rename_project()
 
     def delete_selected(self):
         # Edit > Delete: a project if the project list has focus; otherwise
         # the selected scenes, or the selected clips (removed from this
         # project, or deleted from the library when viewing All clips).
         if self.on_boards():
-            self.delete_boards(self.board_grid.selected_boards())
+            self.delete_boards(self._selected())
         elif self.sidebar.hasFocus() and self.current_project_id():
             self.delete_project()
         elif self.on_scenes_tab():
-            self.delete_scenes([s.id for s in self.scene_grid.selected_scenes()])
+            self.delete_scenes(self._entry, [s.id for s in self._selected()])
         elif self.current_project_id():
-            self.remove_from_project(self.grid.selected_clips())
+            self.remove_from_project(self._selected())
         else:
-            self.delete_from_library(self.grid.selected_clips())
+            self.delete_from_library(self._selected())
 
     # --- boards -------------------------------------------------------------
-    def rename_board(self, bid: str):
-        board = self.boards.get(bid)
-        if not board:
-            return
-        name, ok = QInputDialog.getText(self, "Rename board", "Board name:",
-                                        QLineEdit.EchoMode.Normal, board.name)
-        if ok:
-            try:
-                self.boards.rename(bid, name)
-            except ValueError as e:
-                QMessageBox.warning(self, "Rename board", str(e))
+    def rename_board(self, board: BoardInfo):
+        if ask_name(self, "Rename board", "Board name:", board.name,
+                    lambda name: self.boards.rename(board.id, name)):
             self.refresh()
 
     def delete_boards(self, boards: list[BoardInfo]):
@@ -878,226 +740,195 @@ class LibraryScreen(QWidget):
         if used:
             text += ("\n\nIt's also taken out of these scenes, with its drawings:\n"
                      + "\n".join(used[:8]) + ("\n…" if len(used) > 8 else ""))
-        answer = QMessageBox.question(
-            self, "Delete board", text,
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
-            QMessageBox.StandardButton.Cancel)
-        if answer != QMessageBox.StandardButton.Yes:
+        if not confirm(self, "Delete board", text):
             return
         ids = [b.id for b in boards]
-        self.boardsDeleted.emit(ids)  # lets the player let go of them first
+        self.itemsDeleted.emit(ids)  # lets the player let go of them first
         for bid in ids:
             self.projects.forget_board(bid)
             self.boards.remove(bid)
         self.refresh()
 
-    # --- scenes -------------------------------------------------------------
-    def rename_scene(self, sid: str):
-        pid = self.current_project_id()
-        scene = self.projects.get_scene(pid, sid) if pid else None
-        if not scene:
-            return
-        name, ok = QInputDialog.getText(self, "Rename scene", "Scene name:",
-                                        QLineEdit.EchoMode.Normal, scene.name)
-        if ok:
-            try:
-                self.projects.rename_scene(pid, sid, name)
-            except ValueError as e:
-                QMessageBox.warning(self, "Rename scene", str(e))
+    # --- scenes (also used by the player's Scenes panel) ---------------------
+    def rename_scene(self, pid: str, sid: str):
+        scene = self.projects.get_scene(pid, sid)
+        if scene and ask_name(self, "Rename scene", "Scene name:", scene.name,
+                              lambda name: self.projects.rename_scene(pid, sid, name)):
             self.refresh()
 
-    def delete_scenes(self, sids: list[str]):
-        pid = self.current_project_id()
-        project = self.projects.get(pid) if pid else None
+    def delete_scenes(self, pid: str, sids: list[str]):
+        project = self.projects.get(pid)
         scenes = [s for s in (project.scenes if project else []) if s.id in sids]
         if not scenes:
             return
         what = f"the scene “{scenes[0].name}”" if len(scenes) == 1 else plural(len(scenes), "scene")
-        answer = QMessageBox.question(
-            self, "Delete scene", f"Delete {what}?\n\nIts clips stay in the project.",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
-            QMessageBox.StandardButton.Cancel)
-        if answer == QMessageBox.StandardButton.Yes:
+        if confirm(self, "Delete scene", f"Delete {what}?\n\nIts clips stay in the project."):
             for s in scenes:
                 self.projects.delete_scene(pid, s.id)
             self.refresh()
 
     # --- projects -----------------------------------------------------------
     def new_project(self, select: bool = True) -> Optional[Project]:
-        name, ok = QInputDialog.getText(self, "New project", "Project name:",
-                                        QLineEdit.EchoMode.Normal, self.projects.unique_name())
-        if not ok:
-            return None
-        try:
-            p = self.projects.create(name)
-        except ValueError as e:
-            QMessageBox.warning(self, "New project", str(e))
-            return None
-        if select:
+        p = ask_name(self, "New project", "Project name:", self.projects.unique_name(),
+                     self.projects.create)
+        if p and select:
             self.select_project(p.id)
-        else:
-            self.refresh()
         return p
 
     def rename_project(self, pid: Optional[str] = None):
         p = self.projects.get(pid or self.current_project_id() or "")
-        if not p:
-            return
-        name, ok = QInputDialog.getText(self, "Rename project", "Project name:",
-                                        QLineEdit.EchoMode.Normal, p.name)
-        if ok:
-            try:
-                self.projects.rename(p.id, name)
-            except ValueError as e:
-                QMessageBox.warning(self, "Rename project", str(e))
+        if p and ask_name(self, "Rename project", "Project name:", p.name,
+                          lambda name: self.projects.rename(p.id, name)):
             self.refresh()
 
     def delete_project(self, pid: Optional[str] = None):
         p = self.projects.get(pid or self.current_project_id() or "")
-        if not p:
-            return
-        answer = QMessageBox.question(
-            self, "Delete project",
-            f"Delete the project “{p.name}” and its {plural(len(p.scenes), 'scene')}?\n\n"
-            f"Its clips stay in the library, under All clips.",
-            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.Cancel,
-            QMessageBox.StandardButton.Cancel)
-        if answer == QMessageBox.StandardButton.Yes:
+        if p and confirm(self, "Delete project",
+                         f"Delete the project “{p.name}” and its {plural(len(p.scenes), 'scene')}?"
+                         "\n\nIts clips stay in the library, under All clips."):
             self.projects.delete(p.id)
-            if self._entry == p.id:
-                self._set_entry(ALL_CLIPS)
             self.refresh()
 
     # --- right-click menus --------------------------------------------------
     def _grid_menu(self, pos):
-        item = self.grid.itemAt(pos)
-        if item and not item.isSelected():
-            self.grid.clearSelection()
-            item.setSelected(True)
-        clips = self.grid.selected_clips()
+        clips = self.grid.selected()
         here = self.current_project()
         menu = QMenu(self)
 
         if clips:
             these = "this clip" if len(clips) == 1 else "these clips"
             if here:
-                _menu_action(menu, f"New scene with {these}",
+                menu_action(menu, f"New scene with {these}",
                              lambda: self.newSceneFromClips.emit(here.id, clips),
                              enabled=len(clips) <= MAX_CLIPS_PER_SCENE)
             else:
-                _menu_action(menu, f"Start a new project with {these}",
+                menu_action(menu, f"Start a new project with {these}",
                              lambda: self.newProjectFromClips.emit(clips))
-            _menu_action(menu, "Quick view", lambda: self.quickView.emit(clips[0]))
+            menu_action(menu, "Quick view", lambda: self.quickView.emit(clips[0]))
             menu.addSeparator()
             add_menu = menu.addMenu("Add to project")
             for p in self._project_list:
                 if here is None or p.id != here.id:
-                    _menu_action(add_menu, p.name, lambda pid=p.id: self.add_to_project(clips, pid),
+                    menu_action(add_menu, p.name, lambda pid=p.id: self.add_to_project(clips, pid),
                                  enabled=not all(c.id in p.clip_ids for c in clips))
             if add_menu.actions():
                 add_menu.addSeparator()
-            _menu_action(add_menu, "New project…", lambda: self.add_to_new_project(clips))
+            menu_action(add_menu, "New project…", lambda: self.add_to_new_project(clips))
             if here:
-                _menu_action(menu, f"Remove from “{here.name}”", lambda: self.remove_from_project(clips))
+                menu_action(menu, f"Remove from “{here.name}”", lambda: self.remove_from_project(clips))
             menu.addSeparator()
-            _menu_action(menu, "Delete from library…", lambda: self.delete_from_library(clips))
+            menu_action(menu, "Delete from library…", lambda: self.delete_from_library(clips))
         else:
-            _menu_action(menu, "Import clips…", lambda: self.importRequested.emit())
+            menu_action(menu, "Import clips…", lambda: self.importRequested.emit())
             if here:
-                _menu_action(menu, "Add from library…", self.add_from_library)
+                menu_action(menu, "Add from library…", self.add_from_library)
 
-        menu.exec(self.grid.viewport().mapToGlobal(pos))
+        menu.exec(pos)
 
     def _scene_menu(self, pos):
-        item = self.scene_grid.itemAt(pos)
-        if item and not item.isSelected():
-            self.scene_grid.clearSelection()
-            item.setSelected(True)
-        scenes = self.scene_grid.selected_scenes()
+        scenes = self.scene_grid.selected()
         pid = self._entry
         menu = QMenu(self)
         if scenes:
-            _menu_action(menu, "Open", lambda: self.openScene.emit(pid, scenes[0].id))
-            _menu_action(menu, "Rename…", lambda: self.rename_scene(scenes[0].id))
-            _menu_action(menu, "Delete scene…" if len(scenes) == 1 else "Delete scenes…",
-                         lambda: self.delete_scenes([s.id for s in scenes]))
+            menu_action(menu, "Open", lambda: self.openScene.emit(pid, scenes[0].id))
+            menu_action(menu, "Rename…", lambda: self.rename_scene(pid, scenes[0].id))
+            menu_action(menu, "Delete scene…" if len(scenes) == 1 else "Delete scenes…",
+                         lambda: self.delete_scenes(pid, [s.id for s in scenes]))
             menu.addSeparator()
-        _menu_action(menu, "New scene", lambda: self.newSceneRequested.emit(pid))
-        menu.exec(self.scene_grid.viewport().mapToGlobal(pos))
+        menu_action(menu, "New scene", lambda: self.newSceneRequested.emit(pid))
+        menu.exec(pos)
 
     def _board_menu(self, pos):
-        item = self.board_grid.itemAt(pos)
-        if item and not item.isSelected():
-            self.board_grid.clearSelection()
-            item.setSelected(True)
-        boards = self.board_grid.selected_boards()
+        boards = self.board_grid.selected()
         menu = QMenu(self)
         if boards:
-            _menu_action(menu, "Quick view", lambda: self.openBoard.emit(boards[0]))
-            _menu_action(menu, "Rename…", lambda: self.rename_board(boards[0].id))
+            menu_action(menu, "Quick view", lambda: self.quickView.emit(boards[0]))
+            menu_action(menu, "Rename…", lambda: self.rename_board(boards[0]))
             menu.addSeparator()
-            _menu_action(menu, "Delete board…" if len(boards) == 1 else "Delete boards…",
+            menu_action(menu, "Delete board…" if len(boards) == 1 else "Delete boards…",
                          lambda: self.delete_boards(boards))
         else:
-            _menu_action(menu, "Import boards…", lambda: self.importBoardsRequested.emit())
-        menu.exec(self.board_grid.viewport().mapToGlobal(pos))
+            menu_action(menu, "Import boards…", lambda: self.importBoardsRequested.emit())
+        menu.exec(pos)
 
     def _sidebar_menu(self, pos):
         item = self.sidebar.itemAt(pos)
         pid = item.data(ROLE_ID) if item else None
         menu = QMenu(self)
         if pid == BOARDS:
-            _menu_action(menu, "Import boards…", lambda: self.importBoardsRequested.emit())
+            menu_action(menu, "Import boards…", lambda: self.importBoardsRequested.emit())
             menu.addSeparator()
         elif pid and pid != ALL_CLIPS:
             project = next((p for p in self._project_list if p.id == pid), None)
             if project is not None and project.unloaded:
-                _menu_action(menu, "Load", lambda: self.loadProjectRequested.emit(pid))
+                menu_action(menu, "Load", lambda: self.loadProjectRequested.emit(pid))
             else:
-                _menu_action(menu, "Unload", lambda: self.unloadProjectRequested.emit(pid))
+                menu_action(menu, "Unload", lambda: self.unloadProjectRequested.emit(pid))
             menu.addSeparator()
-            _menu_action(menu, "Rename…", lambda: self.rename_project(pid))
-            _menu_action(menu, "Delete project…", lambda: self.delete_project(pid))
+            menu_action(menu, "Rename…", lambda: self.rename_project(pid))
+            menu_action(menu, "Delete project…", lambda: self.delete_project(pid))
             menu.addSeparator()
-        _menu_action(menu, "New project…", lambda: self.new_project())
+        menu_action(menu, "New project…", lambda: self.new_project())
         menu.exec(self.sidebar.viewport().mapToGlobal(pos))
 
 
-class AddClipsDialog(QDialog):
-    # Pick clips from the library to add to a project.
+class PickerDialog(QDialog):
+    # Choose clips or boards from one or more tabs; `chosen` is the result.
 
-    def __init__(self, project_name: str, clips: list[ClipInfo], parent=None):
+    def __init__(self, title: str, hint: str, pages: list[tuple[str, TileGrid, list, str]],
+                 several: bool = False, parent=None):
+        # pages: (tab label, grid, what to show in it, text if that's nothing)
         super().__init__(parent)
-        self.setWindowTitle(f"Add clips to “{project_name}”")
-        self.resize(820, 560)
-        self.chosen: list[ClipInfo] = []
+        self.setWindowTitle(title)
+        self.resize(860, 580)
+        self.chosen: list = []
+        self.grids = [grid for _label, grid, _records, _empty in pages]
 
-        hint = QLabel("Select one or more clips (Ctrl+click or Shift+click for several).")
+        self.tabs = QTabWidget()
+        self.tabs.setTabBarAutoHide(True)  # hidden if there's only one
+        for label, grid, records, empty_text in pages:
+            if not several:
+                grid.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
+            grid.show_records(records)
+            grid.opened.connect(lambda _record: self.accept())
+            grid.itemSelectionChanged.connect(self._update_button)
+            empty = QLabel(empty_text)
+            empty.setStyleSheet("color: gray; font-size: 12pt;")
+            page = QStackedWidget()
+            page.addWidget(grid)
+            page.addWidget(empty)
+            page.setCurrentWidget(grid if records else empty)
+            self.tabs.addTab(page, label)
+        # Start on the first tab with something in it
+        self.tabs.setCurrentIndex(next((i for i, p in enumerate(pages) if p[2]), 0))
+        self.tabs.currentChanged.connect(lambda _i: self._update_button())
+
         search = QLineEdit()
-        search.setPlaceholderText("Search clips")
+        search.setPlaceholderText("Search")
         search.setClearButtonEnabled(True)
-        self.grid = ClipGrid()
-        self.grid.set_clips(clips)
-        search.textChanged.connect(self.grid.filter)
-        self.grid.itemActivated.connect(lambda _item: self.accept())
+        search.textChanged.connect(lambda t: [g.filter(t) for g in self.grids])
 
-        self.buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Cancel)
-        self.add_btn = self.buttons.addButton("Add", QDialogButtonBox.ButtonRole.AcceptRole)
+        buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Cancel)
+        self.add_btn = buttons.addButton("Add", QDialogButtonBox.ButtonRole.AcceptRole)
         self.add_btn.setEnabled(False)
-        self.buttons.accepted.connect(self.accept)
-        self.buttons.rejected.connect(self.reject)
-        self.grid.itemSelectionChanged.connect(
-            lambda: self.add_btn.setEnabled(bool(self.grid.selected_clips())))
+        buttons.accepted.connect(self.accept)
+        buttons.rejected.connect(self.reject)
 
         top = QHBoxLayout()
-        top.addWidget(hint, 1)
+        top.addWidget(QLabel(hint), 1)
         top.addWidget(search)
         layout = QVBoxLayout(self)
         layout.addLayout(top)
-        layout.addWidget(self.grid, 1)
-        layout.addWidget(self.buttons)
+        layout.addWidget(self.tabs, 1)
+        layout.addWidget(buttons)
+
+    def _selected(self) -> list:
+        return self.grids[self.tabs.currentIndex()].selected()
+
+    def _update_button(self):
+        self.add_btn.setEnabled(bool(self._selected()))
 
     def accept(self):
-        self.chosen = self.grid.selected_clips()
+        self.chosen = self._selected()
         if self.chosen:
             super().accept()
