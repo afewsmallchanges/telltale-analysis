@@ -36,6 +36,20 @@
   </supports>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="1.2.0" date="2026-12-19">
+      <description>
+        <p>New in 1.2.0:</p>
+        <ul>
+          <li>Light, dark or system colour scheme</li>
+          <li>Loop playback, with start and end tabs on the timeline</li>
+          <li>Faster playback with several clips: frames are decoded in the background, on all CPU cores</li>
+          <li>A crop button on every view, and "+" tiles for importing clips and boards and adding scenes</li>
+          <li>Undo and redo buttons sized for touchscreens</li>
+          <li>Keyboard shortcuts in tabs, and a new tutorial (Help menu)</li>
+          <li>First macOS release</li>
+        </ul>
+      </description>
+    </release>
     <release version="1.1.0" date="2026-11-09">
       <description>
         <p>Incremental release 1.1.0</p>

@@ -8,10 +8,9 @@ Features currently implemented
 - [x] crop tool button re-location
 - [x] more natural action button locations (particularly for import windows)
 - [x] Rework shortcuts page
-- [x] Tutorial / guide page
+- [x] tutorial page
 
 ## In Development
-- [] Mac compatability
 - [] Audio during realtime playback
 - [] Improved touchscreen support (bigger buttons)
 - [] Basic pre-import video trim tools (to help save space)
