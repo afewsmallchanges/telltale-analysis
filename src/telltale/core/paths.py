@@ -1,4 +1,4 @@
-# paths.py
+# src/telltale/core/paths.py
 # Where Telltale keeps its data on each operating system.
 #
 #   Linux    ~/.local/share/telltale        (or $XDG_DATA_HOME/telltale)
@@ -26,23 +26,5 @@ def data_dir() -> Path:
         d = Path.home() / "Library" / "Application Support" / APP
     else:
         d = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local" / "share") / APP
-    d.mkdir(parents=True, exist_ok=True)
-    return d
-
-
-def library_dir() -> Path:
-    d = data_dir() / "library"
-    d.mkdir(parents=True, exist_ok=True)
-    return d
-
-
-def projects_dir() -> Path:
-    d = data_dir() / "projects"
-    d.mkdir(parents=True, exist_ok=True)
-    return d
-
-
-def boards_dir() -> Path:
-    d = data_dir() / "boards"
     d.mkdir(parents=True, exist_ok=True)
     return d

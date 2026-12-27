@@ -1,4 +1,4 @@
-# help_dialogs.py
+# src/telltale/ui/help_dialogs.py
 # Help menu: keyboard shortcuts, the tutorial, and About.
 #
 # Shortcuts lists only keys (and key + mouse combinations), in tabs. How
@@ -185,8 +185,7 @@ while, right-click it → <b>Unload</b>: its frames are deleted, but the project
 scenes, sync, zoom, drawings and thumbnails are all kept.</p>
 <p>Right-click → <b>Load</b> (or open one of its scenes) re-imports the frames from
 the original videos. If a video has moved, you'll be asked to find it.</p>
-<p>Clips shared with another loaded project keep their frames. Single clips can be
-unloaded and loaded the same way: right-click them in All clips.</p>
+<p>Clips shared with another loaded project keep their frames.</p>
 """),
 ]
 

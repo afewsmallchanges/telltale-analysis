@@ -1,4 +1,4 @@
-# drawing_layer.py
+# src/telltale/ui/drawing_layer.py
 # Shows a view's drawings on top of the video, as QGraphicsItems in the same
 # video-pixel coordinates as the picture (so they zoom and resize with it).
 #
@@ -8,7 +8,7 @@
 from __future__ import annotations
 
 import copy
-from typing import Callable, Optional
+from typing import Callable, Iterable, Optional
 
 from PySide6.QtCore import QPointF, QRectF, Qt
 from PySide6.QtGui import QColor, QPainterPath, QPen, QPolygonF
@@ -107,9 +107,6 @@ class DrawingLayer:
     def find(self, did: Optional[str]) -> Optional[Drawing]:
         return next((d for d in self.hold + self.quick if d.id == did), None)
 
-    def is_saved(self, did: str) -> bool:
-        return any(d.id == did for d in self.hold)
-
     def at(self, point: list, tolerance: float) -> Optional[Drawing]:
         # The drawing under `point` (video pixels), topmost first.
         for d in reversed(self.visible()):
@@ -138,53 +135,42 @@ class DrawingLayer:
         return copy.deepcopy(self.hold), copy.deepcopy(self.quick)
 
     def restore(self, snap: Snapshot):
-        hold, quick = copy.deepcopy(snap)
-        self.hold = hold
+        self.hold, quick = snap
         self.quick = [d for d in quick if d.frame == self.frame]  # quick ones only on their frame
         for did in list(self._items):  # rebuild everything: drawings may have moved
             self.scene.removeItem(self._items.pop(did))
         self._sync()
 
     # --- changing -----------------------------------------------------------
-    def load(self, drawings_: list[Drawing]):
-        self.hold = list(drawings_)
-        self.quick = []
-        self.selected = None
+    def load(self, saved: Iterable[Drawing]):
+        # Start afresh, for another clip or board.
+        self.hold, self.quick = list(saved), []
+        self.frame = None
         self._sync()
 
     def add(self, d: Drawing, quick: bool):
         (self.quick if quick else self.hold).append(d)
         self._sync()
 
-    def remove(self, did: str) -> bool:
-        before = len(self.hold) + len(self.quick)
+    def remove(self, did: str):
         self.hold = [d for d in self.hold if d.id != did]
         self.quick = [d for d in self.quick if d.id != did]
         self._sync()
-        return len(self.hold) + len(self.quick) < before
 
-    def clear_visible(self) -> int:
-        # "Clear": remove everything showing now. Returns how many saved ones went.
+    def clear_visible(self):
+        # "Clear": remove everything showing now.
         showing = {d.id for d in self.visible()}
-        removed = sum(1 for d in self.hold if d.id in showing)
         self.hold = [d for d in self.hold if d.id not in showing]
         self.quick = []
         self._sync()
-        return removed
 
     def clear_all(self):
         self.hold = []
         self.quick = []
         self._sync()
 
-    def reset(self):
-        # Clip unloaded.
-        self.clear_all()
-        self.frame = None
-
     def _sync(self):
-        shown = self.visible()
-        wanted = {d.id: d for d in shown}
+        wanted = {d.id: d for d in self.visible()}
         if self.selected not in wanted:
             self.selected = None  # it's gone, or off screen
         for did in list(self._items):

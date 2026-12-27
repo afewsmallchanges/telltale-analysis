@@ -1,4 +1,4 @@
-# boards.py
+# src/telltale/core/boards.py
 # Boards: still images or diagrams (course maps, start-line plans, rule
 # diagrams…) that can go in a scene's view and be drawn on, like a clip.
 #
@@ -21,9 +21,8 @@
 from __future__ import annotations
 
 import hashlib
-import json
 import shutil
-from dataclasses import asdict, dataclass, field, fields
+from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
 from typing import Callable, Optional
@@ -31,18 +30,16 @@ from typing import Callable, Optional
 import cv2
 import numpy as np
 
-from . import paths
-from .ingest import ImportFailed
+from .clip import THUMB_FILE
+from .ingest import ImportFailed, write_image, write_thumbnail
+from .record import Record, Store, clean_name, folder_bytes
 
 __all__ = ["BoardInfo", "BoardLibrary", "board_id", "load_image", "IMAGE_EXTENSIONS",
            "ImportFailed"]
 
 # Bump when the folder layout or import settings change (re-import needed).
 FORMAT_VERSION = 1
-META_FILE = "board.json"
 IMAGE_FILE = "image.png"
-THUMB_FILE = "thumb.jpg"
-THUMB_WIDTH = 320
 MAX_SIDE = 4096          # longer side, in pixels, after import
 
 IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".bmp", ".webp", ".tif", ".tiff", ".gif", ".svg"}
@@ -53,7 +50,9 @@ Fallback = Callable[[Path], Optional[np.ndarray]]
 
 
 @dataclass
-class BoardInfo:
+class BoardInfo(Record):
+    META_FILE = "board.json"
+
     id: str
     name: str               # shown in the library; starts as the file name without extension
     source: str             # where the original was last seen
@@ -65,10 +64,6 @@ class BoardInfo:
     folder: str = field(default="", compare=False)
 
     @property
-    def path(self) -> Path:
-        return Path(self.folder)
-
-    @property
     def image_path(self) -> Path:
         return self.path / IMAGE_FILE
 
@@ -76,37 +71,14 @@ class BoardInfo:
     def thumb_path(self) -> Path:
         return self.path / THUMB_FILE
 
-    def save(self):
-        data = {k: v for k, v in asdict(self).items() if k != "folder"}
-        tmp = self.path / (META_FILE + ".tmp")
-        tmp.write_text(json.dumps(data, indent=2))
-        tmp.replace(self.path / META_FILE)  # never leaves a half-written file
-
-    @classmethod
-    def load(cls, folder: Path) -> Optional["BoardInfo"]:
-        # None if the folder isn't a complete, current-version board.
-        try:
-            data = json.loads((Path(folder) / META_FILE).read_text())
-        except (OSError, ValueError):
-            return None
-        known = {f.name for f in fields(cls)} - {"folder"}
-        try:
-            info = cls(**{k: v for k, v in data.items() if k in known})
-        except TypeError:
-            return None
-        if info.version != FORMAT_VERSION or not (Path(folder) / IMAGE_FILE).is_file():
-            return None
-        info.folder = str(Path(folder))
-        return info
+    def check(self):
+        if self.version != FORMAT_VERSION or not self.image_path.is_file():
+            raise ValueError("not a complete, current-version board")
 
 
 def board_id(src: Path) -> str:
     # Hash of the whole file (pictures are small enough to read in full).
-    h = hashlib.sha1()
-    with open(src, "rb") as f:
-        for chunk in iter(lambda: f.read(1024 * 1024), b""):
-            h.update(chunk)
-    return h.hexdigest()[:16]
+    return hashlib.sha1(Path(src).read_bytes()).hexdigest()[:16]
 
 
 def load_image(board: BoardInfo) -> np.ndarray:
@@ -142,51 +114,25 @@ def to_bgr(img: np.ndarray, rgba_order: bool = False) -> np.ndarray:
     return cv2.cvtColor(img, cv2.COLOR_RGB2BGR) if rgba_order else np.ascontiguousarray(img)
 
 
-class BoardLibrary:
-    def __init__(self, root: Optional[Path] = None):
-        self.root = Path(root) if root else paths.boards_dir()
-        self.root.mkdir(parents=True, exist_ok=True)
-
-    # --- looking boards up ----------------------------------------------------
-    def get(self, bid: str) -> Optional[BoardInfo]:
-        return BoardInfo.load(self.root / bid)
-
-    def find(self, src: Path | str) -> Optional[BoardInfo]:
-        # The imported copy of `src`, if there is one.
-        src = Path(src).resolve()
-        info = self.get(board_id(src))
-        if info and info.source != str(src):
-            info.source = str(src)  # the original was moved or renamed
-            info.save()
-        return info
+class BoardLibrary(Store):
+    FOLDER = "boards"
+    RECORD = BoardInfo
+    file_id = staticmethod(board_id)
 
     def boards(self) -> list[BoardInfo]:
         # Every board, oldest first.
-        found = []
-        for folder in self.root.iterdir():
-            if folder.is_dir() and not folder.name.endswith(".part"):
-                info = BoardInfo.load(folder)
-                if info:
-                    found.append(info)
-        return sorted(found, key=lambda b: b.imported_at)
+        return sorted(self.load_all(), key=lambda b: b.imported_at)
 
     def total_size(self, boards: Optional[list[BoardInfo]] = None) -> int:
-        return sum(_folder_bytes(b.path) for b in (boards if boards is not None else self.boards()))
+        return sum(folder_bytes(b.path) for b in (self.boards() if boards is None else boards))
 
-    # --- changing -------------------------------------------------------------
     def rename(self, bid: str, name: str) -> BoardInfo:
         info = self.get(bid)
         if info is None:
             raise KeyError(f"No board with id {bid}")
-        name = " ".join(name.split())[:120]
-        if not name:
-            raise ValueError("A name can't be empty.")
-        info.name = name
+        info.name = clean_name(name)
         info.save()
         return info
-
-    def remove(self, bid: str):
-        shutil.rmtree(self.root / bid, ignore_errors=True)
 
     # --- importing --------------------------------------------------------------
     def import_board(self, src: Path | str, fallback: Optional[Fallback] = None) -> BoardInfo:
@@ -214,11 +160,8 @@ class BoardLibrary:
         shutil.rmtree(final, ignore_errors=True)  # an old-format import
         try:
             work.mkdir(parents=True)
-            _write(work / IMAGE_FILE, ".png", bgr)
-            tw = THUMB_WIDTH
-            thumb = cv2.resize(bgr, (tw, max(1, round(h * tw / w))),
-                               interpolation=cv2.INTER_AREA if w > tw else cv2.INTER_LINEAR)
-            _write(work / THUMB_FILE, ".jpg", thumb, [cv2.IMWRITE_JPEG_QUALITY, 88])
+            write_image(work / IMAGE_FILE, bgr)
+            write_thumbnail(bgr, work / THUMB_FILE)
             info = BoardInfo(
                 id=bid,
                 name=src.stem,
@@ -249,14 +192,3 @@ def _decode(src: Path, fallback: Optional[Fallback]) -> np.ndarray:
             return to_bgr(rgba, rgba_order=True)
     raise ImportFailed(f"{src.name} isn't a picture that can be opened "
                        "(PNG, JPEG, BMP, WebP, TIFF, GIF or SVG).")
-
-
-def _write(path: Path, ext: str, img: np.ndarray, params: Optional[list] = None):
-    ok, buf = cv2.imencode(ext, img, params or [])
-    if not ok:
-        raise ImportFailed(f"Could not save {path.name}")
-    buf.tofile(path)
-
-
-def _folder_bytes(folder: Path) -> int:
-    return sum(f.stat().st_size for f in folder.rglob("*") if f.is_file())
