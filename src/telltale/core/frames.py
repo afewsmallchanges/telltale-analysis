@@ -1,4 +1,4 @@
-# frames.py
+# src/telltale/core/frames.py
 # Reading an imported clip's frames (one JPEG per frame, see clip.py), with
 # a cache, and decoding ahead on background threads.
 #
@@ -19,7 +19,7 @@ from __future__ import annotations
 import os
 import threading
 from collections import OrderedDict
-from concurrent.futures import CancelledError, Future, ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from typing import Iterable, Optional
 
 import cv2
@@ -30,32 +30,24 @@ from .clip import ClipInfo
 
 Size = Optional[tuple[int, int]]   # (width, height) to shrink to; None = full size
 
-_pool: Optional[ThreadPoolExecutor] = None
-_pool_lock = threading.Lock()
-
 
 def decode_threads() -> int:
     # One per CPU thread, leaving one for the window; at least 2, at most 8.
     return max(2, min(8, (os.cpu_count() or 2) - 1))
 
 
-def _executor() -> ThreadPoolExecutor:
-    # One pool of decode threads shared by every clip (made when first needed).
-    global _pool
-    with _pool_lock:
-        if _pool is None:
-            _pool = ThreadPoolExecutor(max_workers=decode_threads(), thread_name_prefix="frames")
-        return _pool
+# Shared by every clip. (It starts its threads when they're first needed.)
+_pool = ThreadPoolExecutor(max_workers=decode_threads(), thread_name_prefix="frames")
 
 
 class FrameSource:
-    def __init__(self, info: ClipInfo, cache_mb: int = 256):
+    def __init__(self, info: ClipInfo, cache_mb: int = 160):
         self.info = info
         self.fps = info.fps
         self.width = info.width
         self.height = info.height
         self.frame_count = info.frame_count
-        self._cache_limit = max(0, cache_mb) * 1024 * 1024    # bytes
+        self._cache_limit = cache_mb * 1024 * 1024    # bytes
         self._cache: OrderedDict[tuple[int, Size], np.ndarray] = OrderedDict()
         self._cached_bytes = 0
         self._pending: dict[tuple[int, Size], Future] = {}
@@ -72,10 +64,7 @@ class FrameSource:
                 return hit
             future = self._pending.get(key)
         if future is not None:
-            try:
-                return future.result()       # being decoded: wait for it
-            except CancelledError:
-                pass
+            return future.result()           # being decoded: wait for it
         return self._decode(*key)            # not asked for yet: decode it here
 
     def request(self, n: int, size: Size = None):
@@ -89,11 +78,9 @@ class FrameSource:
         wanted = [(self.clamp(n), size) for n in frames]
         keep = set(wanted)
         with self._lock:
-            stale = [(k, f) for k, f in self._pending.items() if k not in keep]
-        for key, future in stale:
-            if future.cancel():
-                with self._lock:
-                    self._pending.pop(key, None)
+            stale = [f for k, f in self._pending.items() if k not in keep]
+        for future in stale:
+            future.cancel()  # (this calls _done if it hadn't started)
         for key in wanted:
             self._submit(key)
 
@@ -126,7 +113,7 @@ class FrameSource:
         with self._lock:
             if key in self._cache or key in self._pending:
                 return
-            future = _executor().submit(self._decode, *key)
+            future = _pool.submit(self._decode, *key)
             self._pending[key] = future
         future.add_done_callback(lambda _f, k=key: self._done(k))
 
@@ -146,22 +133,17 @@ class FrameSource:
 
     def _decode(self, n: int, size: Size) -> np.ndarray:
         # Runs on a decode thread (or the caller's): read, shrink, convert, cache.
-        reduce = 1
-        if size is not None:
-            for r in (4, 2):
-                if size[0] * r <= self.width and size[1] * r <= self.height:
-                    reduce = r
-                    break
-        bgr = self._read(n, reduce)
-        if size is not None and (bgr.shape[1], bgr.shape[0]) != size:
-            bgr = cv2.resize(bgr, size, interpolation=cv2.INTER_AREA)
+        if size is None:
+            bgr = self._read(n)
+        else:
+            shrink = min(self.width // size[0], self.height // size[1])
+            bgr = cv2.resize(self._read(n, 4 if shrink >= 4 else 2 if shrink >= 2 else 1), size,
+                             interpolation=cv2.INTER_AREA)
         bgra = cv2.cvtColor(bgr, cv2.COLOR_BGR2BGRA)
         self._store((n, size), bgra)
         return bgra
 
     def _store(self, key, img: np.ndarray):
-        if not self._cache_limit or img.nbytes > self._cache_limit:
-            return
         with self._lock:
             if key in self._cache:
                 return
@@ -173,10 +155,6 @@ class FrameSource:
 
     def clamp(self, n: int) -> int:
         return max(0, min(int(n), self.frame_count - 1))
-
-    def timestamp(self, n: int) -> float:
-        # Seconds from the start of the clip to frame n.
-        return timebase.frame_to_seconds(n, self.info.rate)
 
     def timecode(self, n: int) -> str:
         # mm:ss.ff label, where ff is the frame number within the second.

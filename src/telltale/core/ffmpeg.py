@@ -1,4 +1,4 @@
-# ffmpeg.py
+# src/telltale/core/ffmpeg.py
 # Finding FFmpeg and reading basic facts about a video file.
 #
 # Prefers the FFmpeg bundled with the imageio-ffmpeg pip package, so the app
@@ -11,6 +11,7 @@ import re
 import shutil
 import subprocess
 from dataclasses import dataclass
+from functools import cache
 from pathlib import Path
 from typing import Optional
 
@@ -34,15 +35,11 @@ def ffmpeg_exe() -> str:
         return exe
 
 
-_version_cache: dict[str, int] = {}
-
-
+@cache
 def major_version(exe: str) -> int:
-    if exe not in _version_cache:
-        out = subprocess.run([exe, "-version"], capture_output=True, text=True).stdout
-        m = re.search(r"ffmpeg version n?(\d+)", out)
-        _version_cache[exe] = int(m.group(1)) if m else 7
-    return _version_cache[exe]
+    out = subprocess.run([exe, "-version"], capture_output=True, text=True).stdout
+    m = re.search(r"ffmpeg version n?(\d+)", out)
+    return int(m.group(1)) if m else 7
 
 
 @dataclass
@@ -52,13 +49,12 @@ class ProbeResult:
     has_audio: bool
 
 
-def probe(src: Path, exe: Optional[str] = None) -> ProbeResult:
+def probe(src: Path) -> ProbeResult:
     # Reads FFmpeg's description of the file (no ffprobe needed).
-    exe = exe or ffmpeg_exe()
     err = subprocess.run(
-        [exe, "-hide_banner", "-nostdin", "-i", str(src)],
+        [ffmpeg_exe(), "-hide_banner", "-nostdin", "-i", str(src)],
         capture_output=True,
-        text=True,
+        errors="replace",  # file names and titles can be in any encoding
     ).stderr
 
     duration = fps = None

@@ -1,4 +1,4 @@
-# jog_wheel.py
+# src/telltale/ui/jog_wheel.py
 # An on-screen jog dial for stepping frames by touch or mouse: drag it round
 # like a real jog wheel. Clockwise = forward. Scrolling over it also works.
 # How far to turn per frame is in File > Settings.
@@ -82,14 +82,13 @@ class JogWheel(QWidget):
     def wheelEvent(self, event):
         n = self._wheel.steps(event)
         if n:
-            self._knob_angle += n * max(1, settings.wheel.jog_degrees_per_frame)
             self.stepRequested.emit(n)
-            self.update()
         event.accept()
 
     def spin(self, frames: int):
-        # Turn to match frames moved by something else (playback, scrubbing).
-        if frames:
+        # Turn to match frames moved by something else (playback, scrubbing,
+        # scrolling). While it's being dragged it follows the pointer instead.
+        if frames and self._last is None:
             per = max(1, settings.wheel.jog_degrees_per_frame)
             self._knob_angle = (self._knob_angle + frames * per) % 360
             self.update()

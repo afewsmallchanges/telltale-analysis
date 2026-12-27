@@ -1,4 +1,4 @@
-# clip.py
+# src/telltale/core/clip.py
 # ClipInfo: the record kept for each imported clip, saved as clip.json in
 # the clip's library folder:
 #
@@ -14,19 +14,18 @@
 
 from __future__ import annotations
 
-import json
-from dataclasses import asdict, dataclass, field, fields
+from dataclasses import dataclass, field
 from fractions import Fraction
 from pathlib import Path
 from typing import Optional
 
 from . import timebase
+from .record import Record
 
 # Bump when the folder layout or import settings change. Clips imported with
 # an older version are imported again the next time they are opened.
 FORMAT_VERSION = 1
 
-META_FILE = "clip.json"
 FRAMES_DIR = "frames"
 FRAME_PATTERN = "%06d.jpg"
 AUDIO_FILE = "audio.m4a"
@@ -34,7 +33,9 @@ THUMB_FILE = "thumb.jpg"
 
 
 @dataclass
-class ClipInfo:
+class ClipInfo(Record):
+    META_FILE = "clip.json"
+
     id: str                 # from the original file's contents (see library.clip_id)
     name: str               # original file name, e.g. "start_race3.mp4"
     source: str             # where the original was last seen
@@ -52,7 +53,7 @@ class ClipInfo:
     # --- frame rate ---------------------------------------------------------
     @property
     def rate(self) -> Fraction:
-        return timebase.parse_rate(self.frame_rate)
+        return Fraction(self.frame_rate)
 
     @property
     def fps(self) -> float:
@@ -63,12 +64,8 @@ class ClipInfo:
         return timebase.frame_to_seconds(self.frame_count, self.rate)
 
     # --- files --------------------------------------------------------------
-    @property
-    def path(self) -> Path:
-        return Path(self.folder)
-
     def frame_path(self, n: int) -> Path:
-        return self.path / FRAMES_DIR / (FRAME_PATTERN % n)
+        return self.frames_dir / (FRAME_PATTERN % n)
 
     @property
     def audio_path(self) -> Optional[Path]:
@@ -88,26 +85,6 @@ class ClipInfo:
         # last frame is checked: frames/ is only ever removed or added whole.
         return self.frame_path(self.frame_count - 1).is_file()
 
-    # --- saving / loading ---------------------------------------------------
-    def save(self):
-        data = {k: v for k, v in asdict(self).items() if k != "folder"}
-        tmp = self.path / (META_FILE + ".tmp")
-        tmp.write_text(json.dumps(data, indent=2))
-        tmp.replace(self.path / META_FILE)  # never leaves a half-written file
-
-    @classmethod
-    def load(cls, folder: Path) -> Optional["ClipInfo"]:
-        # Returns None if the folder isn't a complete, current-version clip.
-        try:
-            data = json.loads((Path(folder) / META_FILE).read_text())
-        except (OSError, ValueError):
-            return None
-        known = {f.name for f in fields(cls)} - {"folder"}
-        try:
-            info = cls(**{k: v for k, v in data.items() if k in known})
-        except TypeError:
-            return None
-        if info.version != FORMAT_VERSION or info.frame_count < 1:
-            return None
-        info.folder = str(Path(folder))
-        return info
+    def check(self):
+        if self.version != FORMAT_VERSION or self.frame_count < 1:
+            raise ValueError("not a complete, current-version clip")

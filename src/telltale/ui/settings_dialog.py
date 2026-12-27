@@ -1,3 +1,5 @@
+# src/telltale/ui/settings_dialog.py
+
 """Settings dialog for scroll wheel and touchpad frame stepping."""
 
 from __future__ import annotations
@@ -68,33 +70,27 @@ class SettingsDialog(QDialog):
         self.setWindowTitle("Settings")
         self.setMinimumWidth(460)
         self._original = settings.wheel.copy()
-        w = settings.wheel
 
         self.direction = QComboBox()
         self.direction.addItem("Next frame", True)
         self.direction.addItem("Previous frame", False)
-        self.direction.setCurrentIndex(0 if w.up_is_forward else 1)
 
         self.per_click = QSpinBox()
         self.per_click.setRange(1, 50)
         self.per_click.setSuffix(" frame(s)")
-        self.per_click.setValue(w.frames_per_click)
 
         self.touchpad = QSpinBox()
         self.touchpad.setRange(1, 200)
         self.touchpad.setSuffix(" px per frame")
-        self.touchpad.setValue(w.touchpad_px_per_frame)
         self.touchpad.setToolTip("Higher = slower, finer control on a touchpad")
 
         self.shift = QSpinBox()
         self.shift.setRange(1, 250)
         self.shift.setPrefix("× ")
-        self.shift.setValue(w.shift_multiplier)
 
         self.jog = QSpinBox()
         self.jog.setRange(2, 90)
         self.jog.setSuffix("° per frame")
-        self.jog.setValue(w.jog_degrees_per_frame)
         self.jog.setToolTip("How far to turn the on-screen jog wheel for one frame. "
                             "Smaller = faster.")
 
@@ -129,20 +125,16 @@ class SettingsDialog(QDialog):
         scroll_layout.addWidget(note)
 
         # Drawing tab
-        d = settings.drawing
-        self._original_drawing = d.copy()
         self.hold = QDoubleSpinBox()
         self.hold.setRange(0.0, 10.0)
         self.hold.setSingleStep(0.1)
         self.hold.setDecimals(1)
         self.hold.setSuffix(" s either side")
-        self.hold.setValue(d.hold_seconds)
         self.hold.setToolTip("How long a Hold drawing stays on screen before and after "
                              "the frame it was drawn on. 0 = that frame only.")
         self.thickness = QSpinBox()
         self.thickness.setRange(2, 30)
         self.thickness.setSuffix(" px")
-        self.thickness.setValue(d.line_width)
         self.thickness.setToolTip("Line thickness for new drawings, as it looks when you draw")
         draw_form = QFormLayout()
         draw_form.addRow("Hold drawings for:", self.hold)
@@ -157,9 +149,6 @@ class SettingsDialog(QDialog):
         self.scheme = QComboBox()
         for value, label in theme.MODES.items():
             self.scheme.addItem(label, value)
-        self.scheme.setCurrentIndex(max(0, self.scheme.findData(self._original_scheme)))
-        self.scheme.currentIndexChanged.connect(
-            lambda _i: theme.apply(str(self.scheme.currentData())))
         scheme_note = QLabel("System follows your computer's light / dark setting, and "
                              "changes when it does.")
         scheme_note.setWordWrap(True)
@@ -174,7 +163,6 @@ class SettingsDialog(QDialog):
 
         # Player tab
         self.show_counter = QCheckBox("Show the time and frame number by the timeline")
-        self.show_counter.setChecked(bool(settings.player.show_counter))
         player_tab = QWidget()
         player_layout = QVBoxLayout(player_tab)
         player_layout.addWidget(self.show_counter)
@@ -190,33 +178,35 @@ class SettingsDialog(QDialog):
         layout.addWidget(tabs)
         layout.addWidget(buttons)
 
+        self._show(settings.wheel, settings.drawing, self._original_scheme, settings.player)
+        self.scheme.currentIndexChanged.connect(lambda _i: theme.apply(self.scheme.currentData()))
         self.direction.currentIndexChanged.connect(self._apply_live)
         for box in (self.per_click, self.touchpad, self.shift, self.jog):
             box.valueChanged.connect(self._apply_live)
 
-    def _current(self) -> settings.WheelSettings:
-        return settings.WheelSettings(
-            up_is_forward=bool(self.direction.currentData()),
-            frames_per_click=self.per_click.value(),
-            touchpad_px_per_frame=self.touchpad.value(),
-            shift_multiplier=self.shift.value(),
-            jog_degrees_per_frame=self.jog.value(),
-        )
-
-    def _apply_live(self, *_):
-        settings.wheel.update_from(self._current())
+    def _show(self, wheel: settings.WheelSettings, drawing: settings.DrawingSettings,
+              scheme: str, player: settings.PlayerSettings):
+        self.direction.setCurrentIndex(0 if wheel.up_is_forward else 1)
+        self.per_click.setValue(wheel.frames_per_click)
+        self.touchpad.setValue(wheel.touchpad_px_per_frame)
+        self.shift.setValue(wheel.shift_multiplier)
+        self.jog.setValue(wheel.jog_degrees_per_frame)
+        self.hold.setValue(drawing.hold_seconds)
+        self.thickness.setValue(drawing.line_width)
+        self.scheme.setCurrentIndex(self.scheme.findData(scheme))
+        self.show_counter.setChecked(player.show_counter)
 
     def _restore_defaults(self):
-        d = settings.WheelSettings()
-        self.direction.setCurrentIndex(0 if d.up_is_forward else 1)
-        self.per_click.setValue(d.frames_per_click)
-        self.touchpad.setValue(d.touchpad_px_per_frame)
-        self.shift.setValue(d.shift_multiplier)
-        self.jog.setValue(d.jog_degrees_per_frame)
-        self.hold.setValue(settings.DrawingSettings().hold_seconds)
-        self.thickness.setValue(settings.DrawingSettings().line_width)
-        self.scheme.setCurrentIndex(self.scheme.findData(settings.AppearanceSettings().colour_scheme))
-        self.show_counter.setChecked(settings.PlayerSettings().show_counter)
+        self._show(settings.WheelSettings(), settings.DrawingSettings(),
+                   settings.AppearanceSettings().colour_scheme, settings.PlayerSettings())
+
+    def _apply_live(self, *_):
+        w = settings.wheel
+        w.up_is_forward = self.direction.currentData()
+        w.frames_per_click = self.per_click.value()
+        w.touchpad_px_per_frame = self.touchpad.value()
+        w.shift_multiplier = self.shift.value()
+        w.jog_degrees_per_frame = self.jog.value()
 
     def accept(self):
         self._apply_live()
@@ -224,7 +214,7 @@ class SettingsDialog(QDialog):
         settings.drawing.hold_seconds = round(self.hold.value(), 1)
         settings.drawing.line_width = self.thickness.value()
         settings.drawing.save()
-        settings.appearance.colour_scheme = str(self.scheme.currentData())
+        settings.appearance.colour_scheme = self.scheme.currentData()
         settings.appearance.save()
         settings.player.show_counter = self.show_counter.isChecked()
         settings.player.save()
@@ -232,7 +222,6 @@ class SettingsDialog(QDialog):
 
     def reject(self):
         settings.wheel.update_from(self._original)
-        settings.drawing.update_from(self._original_drawing)
-        if str(self.scheme.currentData()) != self._original_scheme:
+        if self.scheme.currentData() != self._original_scheme:
             theme.apply(self._original_scheme)  # undo the preview
         super().reject()

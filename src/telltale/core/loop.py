@@ -1,4 +1,4 @@
-# loop.py
+# src/telltale/core/loop.py
 # Loop playback: playing between a start and an end point over and over.
 #
 # Both points are moments on the scene's master clock (exact Fractions, like
