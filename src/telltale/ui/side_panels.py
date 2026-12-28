@@ -54,6 +54,7 @@ TOOLS = [  # (tool id = icon name, tooltip)
     ("bendy", "Bendy arrow — draw the path, as many bends as you like"),
     ("ellipse", "Circle / ellipse — drag across it; hold Shift for a circle"),
     ("pen", "Pen — draw freehand"),
+    ("laser", "Laser pointer — hold the mouse button down to point something out"),
 ]
 
 
@@ -62,6 +63,7 @@ def segment_style(t: theme.Theme) -> str:
     QToolButton {{ border: 1px solid {t.border}; padding: 4px 0; background: {t.control}; }}
     QToolButton:checked {{ background: #7a2cf0; color: white; border-color: #7a2cf0; }}
     QToolButton:hover:!checked {{ background: {t.control_hover}; }}
+    QToolButton:disabled {{ color: {t.muted}; background: {t.control}; border-color: {t.border}; }}
 """
 
 
@@ -98,11 +100,13 @@ def _segmented(parent: QWidget, options: list[tuple[str, str, str]], on_pick) ->
 
 
 class ToolsPanel(QWidget):
-    # Drawing tools, Quick | Hold, Solid | Dashed, colours and the jog wheel.
+    # Drawing tools, Quick | Hold (Dot | Draw for the laser pointer),
+    # Solid | Dashed, colours and the jog wheel.
     # Click a tool to draw with it; click it again to put it down.
 
     toolChanged = Signal(object)    # tool id, or None
     modeChanged = Signal(str)       # "quick" or "hold"
+    laserModeChanged = Signal(str)  # "dot" or "draw"
     styleChanged = Signal(str)      # "solid" or "dashed"
     colourChanged = Signal(str)
     undoRequested = Signal()
@@ -149,6 +153,11 @@ class ToolsPanel(QWidget):
             ("hold", "Hold", "Hold: saved with the scene and shown on their frame, with a short "
                              "hold either side (File → Settings → Drawing)"),
         ], self.set_mode)
+        laser_modes, self.laser_buttons = _segmented(self, [
+            ("dot", "Dot", "Dot: shows only while the mouse button is down"),
+            ("draw", "Draw", "Draw: leaves a trail that fades out when you let go.\n"
+                             "Press again before it's gone to bring it back and add to it."),
+        ], self.set_laser_mode)
         styles, self.style_buttons = _segmented(self, [
             ("solid", "Solid", "Solid lines"),
             ("dashed", "Dashed", "Dashed lines"),
@@ -206,6 +215,7 @@ class ToolsPanel(QWidget):
         layout.addLayout(grid)
         layout.addSpacing(2)
         layout.addLayout(modes)
+        layout.addLayout(laser_modes)
         layout.addLayout(styles)
         layout.addLayout(colours)
         layout.addLayout(history)
@@ -215,17 +225,31 @@ class ToolsPanel(QWidget):
         self.mode = "quick"
         self.style = "solid"
         self.colour = DRAW_COLOURS[0][0]
+        self.set_tool(None)
 
     def set_tool(self, tool: Optional[str]):
         self.tool = tool
         for t, b in self.tool_buttons.items():
             b.setChecked(t == tool)
+        # The laser has its own modes in place of Quick | Hold, and is always solid.
+        laser = tool == "laser"
+        for b in self.mode_buttons.values():
+            b.setVisible(not laser)
+        for b in self.laser_buttons.values():
+            b.setVisible(laser)
+        for b in self.style_buttons.values():
+            b.setEnabled(not laser)
         self.toolChanged.emit(tool)
 
     def set_mode(self, mode: str):
         self.mode = mode if mode in self.mode_buttons else "quick"
         self.mode_buttons[self.mode].setChecked(True)
         self.modeChanged.emit(self.mode)
+
+    def set_laser_mode(self, mode: str):
+        mode = mode if mode in self.laser_buttons else "dot"
+        self.laser_buttons[mode].setChecked(True)
+        self.laserModeChanged.emit(mode)
 
     def set_style(self, style: str):
         self.style = style if style in self.style_buttons else "solid"

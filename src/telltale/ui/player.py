@@ -99,6 +99,7 @@ class PlayerScreen(QWidget):
         self.tools.jog.pressed.connect(self.pause)
         self.tools.toolChanged.connect(self._tool_changed)
         self.tools.modeChanged.connect(lambda m: settings.set_ui_value("draw/mode", m))
+        self.tools.laserModeChanged.connect(self._laser_mode_changed)
         self.tools.colourChanged.connect(self._colour_changed)
         self.tools.styleChanged.connect(self._style_changed)
         self.tools.undoRequested.connect(self.undo_drawing)
@@ -254,6 +255,7 @@ class PlayerScreen(QWidget):
         self._build_timer_menu()
         self._relayout()
         self.tools.set_mode(settings.ui_value("draw/mode", "quick"))
+        self.tools.set_laser_mode(settings.ui_value("draw/laser", "dot"))
         self.tools.set_style(settings.ui_value("draw/style", "solid"))
         self.tools.set_colour(settings.ui_value("draw/colour", "#ff3b30"))
         self.refresh()
@@ -531,6 +533,11 @@ class PlayerScreen(QWidget):
     def put_down_tool(self):
         if self.tools.tool is not None:
             self.tools.set_tool(None)
+
+    def _laser_mode_changed(self, mode: str):
+        settings.set_ui_value("draw/laser", mode)
+        for pane in self.panes:
+            pane.view.laser.mode = mode
 
     def _colour_changed(self, colour: str):
         settings.set_ui_value("draw/colour", colour)

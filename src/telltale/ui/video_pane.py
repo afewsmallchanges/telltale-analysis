@@ -39,6 +39,7 @@ from ..core.frames import FrameSource
 from .drawing_layer import Z_DRAWINGS, DrawingLayer, make_item
 from . import theme
 from .icons import icon, set_icon
+from .laser import Laser
 from .wheel import TimelineSlider, WheelStepper
 
 # One colour per pane, used for its border and its sync bar (red, blue, green, amber).
@@ -108,7 +109,8 @@ class PaneView(QGraphicsView):
 
         # Drawing
         self.layer = DrawingLayer(self._scene)
-        self.tool: Optional[str] = None   # "arrow", "line", "ellipse", "pen" or None
+        self.laser = Laser(self._scene)
+        self.tool: Optional[str] = None   # "arrow", "line", "ellipse", "pen", "laser"… or None
         self.colour = "#ff3b30"
         self.line_style = "solid"
         self.frame: Optional[int] = None  # clip frame on show (drawings are pinned to it)
@@ -292,6 +294,7 @@ class PaneView(QGraphicsView):
     def _cancel_stroke(self):
         self._stroke = None
         self._show_preview(None)
+        self.laser.clear()
 
     # --- mouse --------------------------------------------------------------
     def wheelEvent(self, event):
@@ -307,6 +310,10 @@ class PaneView(QGraphicsView):
             self._band_origin = event.position().toPoint()
             self._band.setGeometry(QRect(self._band_origin, QSize()))
             self._band.show()
+            event.accept()
+            return
+        if self.tool == "laser" and left and self._size is not None:
+            self.laser.press(self._video_point(event), self.colour, self._video_width())
             event.accept()
             return
         if self.tool and left and self._size is not None:
@@ -326,7 +333,15 @@ class PaneView(QGraphicsView):
                 return
         super().mousePressEvent(event)
 
+    def mouseDoubleClickEvent(self, event):
+        # Qt sends this instead of a press for the second of two quick clicks.
+        self.mousePressEvent(event)
+
     def mouseMoveEvent(self, event):
+        if self.laser.on:
+            self.laser.move(self._video_point(event))
+            event.accept()
+            return
         if self._band_origin is not None:
             self._band.setGeometry(QRect(self._band_origin, event.position().toPoint()).normalized())
             event.accept()
@@ -353,6 +368,10 @@ class PaneView(QGraphicsView):
         super().mouseMoveEvent(event)
 
     def mouseReleaseEvent(self, event):
+        if self.laser.on:
+            self.laser.release()
+            event.accept()
+            return
         if self._drag is not None:
             self._drag = None
             if self._moving:

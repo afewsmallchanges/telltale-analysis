@@ -61,6 +61,7 @@ class WheelSettings(_Group):
 class DrawingSettings(_Group):
     hold_seconds: float = 0.5         # "Hold" drawings show this long either side of their frame
     line_width: int = 6               # thickness on screen when drawn, in pixels
+    laser_fade_seconds: float = 1.5   # laser pointer: the trail takes this long to fade out
 
     GROUP: ClassVar[str] = "drawing"
 
@@ -80,8 +81,8 @@ class PlayerSettings(_Group):
 
 
 # Small values the UI remembers between sessions (e.g. last selected project).
-def ui_value(key: str, default=None):
-    return _store().value(f"ui/{key}", default)
+def ui_value(key: str, default):
+    return _store().value(f"ui/{key}", default, type=type(default))
 
 
 def set_ui_value(key: str, value):

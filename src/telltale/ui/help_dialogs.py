@@ -126,6 +126,14 @@ every bend of your path), ellipse, or freehand pen.</p>
 show for a short time around it (set in Settings → Drawing).</li>
 </ul>
 <p>On a board, everything stays until you clear it.</p>
+<h3>Laser pointer</h3>
+<p>For pointing something out without drawing on the video. It's never saved, and it
+works while the video plays. Hold the mouse button down over the picture:</p>
+<ul>
+<li><b>Dot</b> shows a dot until you let go.</li>
+<li><b>Draw</b> leaves a trail that fades out when you let go (set how fast in Settings →
+Drawing). Press again before it's gone to bring it back and add to it.</li>
+</ul>
 <h3>Changing drawings</h3>
 <ul>
 <li>With no tool picked up, click a drawing to select it, then drag to move it.</li>
