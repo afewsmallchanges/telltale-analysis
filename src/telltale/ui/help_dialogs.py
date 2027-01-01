@@ -53,7 +53,9 @@ SHORTCUTS = [
         ("New project", "[Ctrl+N]"),
         ("New scene in this project", "[Ctrl+Shift+N]"),
         ("Import clips", "[Ctrl+I]"),
+        ("Add videos without importing them", "[Ctrl+Shift+I]"),
         ("Import boards", "[Ctrl+B]"),
+        ("Tags and details of the selected clips", "[Ctrl+T], also in the player"),
         ("Open a clip and play it", "[Ctrl+O]"),
         ("Rename", "[F2]"),
         ("Delete / remove the selection", "[Delete]"),
@@ -82,7 +84,7 @@ space; the original video isn't changed.</p>
 zoom and drawings saved as you go.</p>
 <h3>First steps</h3>
 <ol>
-<li>Drag videos onto the window, or click the <b>+</b> tile in <b>All clips</b>.</li>
+<li>Drag videos onto the window, or click the <b>+</b> tile in <b>Clips</b>.</li>
 <li>Right-click a clip → <b>Start a new project</b>, or make a project and add clips to it.</li>
 <li>In the project's <b>Scenes</b> tab, click the <b>+</b> tile for a new scene,
 then double-click a scene to open it in the player.</li>
@@ -181,7 +183,7 @@ start and end for next time.</p>
 <p>Boards are pictures — a course map, a start-line plan, a rules diagram — that you
 can put in a scene next to your clips and draw on.</p>
 <ul>
-<li>Import them from <b>Boards</b> (under All clips) with the <b>+</b> tile, or drag
+<li>Import them from <b>Boards</b> (under Clips) with the <b>+</b> tile, or drag
 picture files onto the window. PNG, JPEG, BMP, WebP, TIFF, GIF and SVG work.</li>
 <li>To put one in a view, click the view's <b>+</b> and choose the <b>Boards</b> tab.</li>
 <li><b>Blank</b>, first in that tab, is an empty board that fills its view: white in the light
@@ -190,6 +192,34 @@ it was added in (Settings → Appearance).</li>
 <li>Right-click a board in Boards to rename or delete it. Deleting it removes it from
 every scene that uses it.</li>
 </ul>
+"""),
+    ("Finding clips", """
+<h3>Tags and details</h3>
+<p>Describe your clips once and you can find them again without watching them. Select
+one or more, then <b>Edit → Tags and details…</b> (or right-click; it works on a view
+in the player too).</p>
+<ul>
+<li><b>Tags</b> are words or phrases: tacking, bottom mark, upwind hiking.</li>
+<li><b>Details</b> have a value, such as a wind strength of 15 kts. Set up your own in
+Settings → Library: each is a speed, distance, temperature or any text.</li>
+</ul>
+<h3>Searching</h3>
+<p>The search box looks at names, tags and details together, and finds clips that match
+everything you type:</p>
+<ul>
+<li><b>tacking 15kts</b> — tagged “tacking”, with a speed of 15 kts</li>
+<li><b>tacking 12-18kts</b>, <b>&gt;15kts</b> or <b>&lt;10kts</b> — a range</li>
+</ul>
+<p>Other units of the same kind are compared too, so 28km/h finds 15 kts.</p>
+<h3>Library and Clips</h3>
+<p><b>Library</b> lists every video, including ones you've only added. <b>Clips</b> lists
+those imported for frame stepping.
+Adding a video takes up no space, so you can add a whole day's footage, tag it, and
+then import just the clips you need: select them and click <b>Import as clips</b>, or
+open one. Tags and details stay with it.</p>
+<h3>Sorting</h3>
+<p><b>Sort by</b> puts clips in order of file name, date taken, date imported or source
+folder. <b>All</b> is the page's own order.</p>
 """),
     ("Saving space", """
 <h3>Unloading projects</h3>

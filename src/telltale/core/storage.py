@@ -68,4 +68,4 @@ def clips_to_load(projects: ProjectStore, library: Library, pid: str) -> list[Cl
     if project is None:
         return []
     found = (library.get(cid) for cid in project.all_clip_ids())
-    return [c for c in found if c is not None and not c.has_frames]
+    return [c for c in found if c is not None and c.frame_count and not c.has_frames]

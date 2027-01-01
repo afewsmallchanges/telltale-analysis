@@ -13,14 +13,20 @@ from PySide6.QtWidgets import (
     QDialogButtonBox,
     QDoubleSpinBox,
     QFormLayout,
+    QHBoxLayout,
     QLabel,
+    QLineEdit,
+    QMessageBox,
+    QPushButton,
     QSpinBox,
     QTabWidget,
+    QToolButton,
     QVBoxLayout,
     QWidget,
 )
 
 from .. import settings
+from ..core.labels import KINDS, UNITS, Detail, dump_details, load_details
 from . import theme
 from .wheel import WheelStepper
 
@@ -60,6 +66,48 @@ class ScrollTestPad(QWidget):
         p.setPen(QColor(t.text))
         p.drawText(self.rect().adjusted(0, 20, 0, 0), Qt.AlignmentFlag.AlignCenter,
                    f"frame {self.frame:+d}")
+
+
+class DetailRow(QWidget):
+    # One of the details clips can be given: its name, kind and unit.
+
+    def __init__(self, detail: Detail):
+        super().__init__()
+        self.was = detail.name
+        self.name = QLineEdit()
+        self.name.setText(detail.name)
+        self.name.setPlaceholderText("Name, e.g. Wind strength")
+        self.kind = QComboBox()
+        for kind, label in KINDS.items():
+            self.kind.addItem(label, kind)
+        self.unit = QComboBox()
+        self.unit.setToolTip("Used for a number typed without a unit. Values already\n"
+                             "saved keep theirs.")
+        remove = QToolButton()
+        remove.setText("✕")
+        remove.setToolTip("Remove this detail. Clips that have it keep it.")
+        remove.clicked.connect(lambda: self.hide())
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.addWidget(self.name, 1)
+        layout.addWidget(self.kind)
+        layout.addWidget(self.unit)
+        layout.addWidget(remove)
+        self.kind.setCurrentIndex(self.kind.findData(detail.kind))
+        self._kind_changed()
+        self.unit.setCurrentIndex(max(0, self.unit.findData(detail.unit)))
+        self.kind.currentIndexChanged.connect(lambda _i: self._kind_changed())
+
+    def _kind_changed(self):
+        units = UNITS.get(self.kind.currentData(), {})
+        self.unit.clear()
+        for unit in units:
+            self.unit.addItem(unit, unit)
+        self.unit.setVisible(bool(units))
+
+    def detail(self) -> Detail:
+        return Detail(" ".join(self.name.text().split()), self.kind.currentData(),
+                      self.unit.currentData() or "")
 
 
 class SettingsDialog(QDialog):
@@ -181,10 +229,32 @@ class SettingsDialog(QDialog):
         player_layout.addWidget(self.show_counter)
         player_layout.addStretch()
 
+        # Library tab: the details clips can be given
+        self.renamed_details: dict[str, str] = {}   # old name -> new name, once accepted
+        self.detail_rows: list[DetailRow] = []
+        self._details_layout = QVBoxLayout()
+        for detail in load_details(settings.library.details):
+            self._add_detail(detail)
+        add_detail = QPushButton("Add detail")
+        add_detail.setAutoDefault(False)
+        add_detail.clicked.connect(lambda: self._add_detail(Detail("")).name.setFocus())
+        details_note = QLabel("Details describe a clip with a value, like a wind strength of 15 kts. "
+                              "Fill them in with Edit → Tags and details…, then search for “15kts”. "
+                              "A custom detail can be any text, such as a sailor or a venue.")
+        details_note.setWordWrap(True)
+        details_note.setStyleSheet("color: gray;")
+        library_tab = QWidget()
+        library_layout = QVBoxLayout(library_tab)
+        library_layout.addWidget(details_note)
+        library_layout.addLayout(self._details_layout)
+        library_layout.addWidget(add_detail)
+        library_layout.addStretch()
+
         tabs = QTabWidget()
         tabs.addTab(scroll_tab, "Scroll && jog wheel")
         tabs.addTab(draw_tab, "Drawing")
         tabs.addTab(player_tab, "Player")
+        tabs.addTab(library_tab, "Library")
         tabs.addTab(look_tab, "Appearance")
 
         layout = QVBoxLayout(self)
@@ -211,7 +281,25 @@ class SettingsDialog(QDialog):
         self.blank_follow.setChecked(appearance.blank_boards_follow)
         self.show_counter.setChecked(player.show_counter)
 
+    def _add_detail(self, detail: Detail) -> DetailRow:
+        row = DetailRow(detail)
+        self.detail_rows.append(row)
+        self._details_layout.addWidget(row)
+        return row
+
+    def _save_details(self) -> bool:
+        rows = [(row.was, row.detail()) for row in self.detail_rows if not row.isHidden()]
+        rows = [(was, d) for was, d in rows if d.name]
+        if len({d.name.casefold() for _was, d in rows}) < len(rows):
+            QMessageBox.warning(self, "Settings", "Two details have the same name.")
+            return False
+        self.renamed_details = {was: d.name for was, d in rows if was and was != d.name}
+        settings.library.details = dump_details([d for _was, d in rows])
+        settings.library.save()
+        return True
+
     def _restore_defaults(self):
+        # (Not the Library tab: it holds the user's own list.)
         self._show(settings.WheelSettings(), settings.DrawingSettings(),
                    settings.AppearanceSettings(), settings.PlayerSettings())
 
@@ -224,6 +312,8 @@ class SettingsDialog(QDialog):
         w.jog_degrees_per_frame = self.jog.value()
 
     def accept(self):
+        if not self._save_details():
+            return
         self._apply_live()
         settings.wheel.save()
         settings.drawing.hold_seconds = round(self.hold.value(), 1)

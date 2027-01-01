@@ -10,6 +10,8 @@ from typing import ClassVar
 
 from PySide6.QtCore import QSettings
 
+from .core.labels import Detail, dump_details
+
 
 def _store() -> QSettings:
     return QSettings("telltale", "telltale")
@@ -81,6 +83,14 @@ class PlayerSettings(_Group):
     GROUP: ClassVar[str] = "player"
 
 
+@dataclass
+class LibrarySettings(_Group):
+    # The details clips can be given (see core/labels.py), as JSON
+    details: str = dump_details([Detail("Wind strength", "speed", "kts")])
+
+    GROUP: ClassVar[str] = "library"
+
+
 # Small values the UI remembers between sessions (e.g. last selected project).
 def ui_value(key: str, default):
     return _store().value(f"ui/{key}", default, type=type(default))
@@ -97,3 +107,4 @@ wheel = WheelSettings.load()
 drawing = DrawingSettings.load()
 appearance = AppearanceSettings.load()
 player = PlayerSettings.load()
+library = LibrarySettings.load()

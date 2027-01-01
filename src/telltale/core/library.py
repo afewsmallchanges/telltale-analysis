@@ -1,6 +1,7 @@
 # src/telltale/core/library.py
-# The clip library: every imported clip lives in its own folder, named by its
-# clip id (see clip.py for the layout).
+# The clip library: every video lives in its own folder, named by its clip id
+# (see clip.py for the layout). One that's only been added (add_video) takes up
+# next to no space; importing it as a clip makes its frames.
 #
 # A clip's id comes from the contents of the original file, not its name or
 # location, so a renamed or moved file is recognised instead of being imported
@@ -14,12 +15,13 @@ from __future__ import annotations
 import hashlib
 import shutil
 import threading
+from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
-from typing import Optional
+from typing import Iterable, Optional
 
 from . import ffmpeg, ingest, timebase
-from .clip import FRAMES_DIR, ClipInfo
+from .clip import FRAMES_DIR, THUMB_FILE, ClipInfo
 from .ingest import ImportCancelled, ImportFailed, ProgressCallback
 from .record import Store, folder_bytes
 
@@ -48,9 +50,12 @@ class Library(Store):
     file_id = staticmethod(clip_id)
 
     # --- looking clips up ---------------------------------------------------
-    def clips(self) -> list[ClipInfo]:
-        # Every imported clip, oldest first.
+    def videos(self) -> list[ClipInfo]:
+        # Every video, imported as a clip or not, oldest first.
         return sorted(self.load_all(), key=lambda c: c.imported_at)
+
+    def clips(self) -> list[ClipInfo]:
+        return [c for c in self.videos() if c.frame_count]
 
     def size_on_disk(self, cid: str) -> int:
         # Bytes used by a clip's folder. Measured once, then kept in clip.json.
@@ -66,6 +71,33 @@ class Library(Store):
     def total_size(self, clips: Optional[list[ClipInfo]] = None) -> int:
         return sum(c.disk_bytes or self.size_on_disk(c.id)
                    for c in (self.clips() if clips is None else clips))
+
+    def fill_dates(self):
+        # Look up when clips were filmed, for those imported before that was saved.
+        for info in self.load_all():
+            if not info.taken_at and Path(info.source).is_file():
+                info.taken_at = ffmpeg.probe(Path(info.source)).taken_at
+                info.save()
+
+    # --- tags and details (see labels.py) -----------------------------------
+    def tags(self) -> list[str]:
+        # Every tag in use.
+        return sorted({t for c in self.load_all() for t in c.tags}, key=str.casefold)
+
+    def label(self, cids: Iterable[str], add: Iterable[str], drop: Iterable[str],
+              details: dict[str, str]):
+        # Add and remove tags, and set details ("" removes one).
+        for info in filter(None, map(self.get, cids)):
+            info.tags = sorted(set(info.tags) - set(drop) | set(add), key=str.casefold)
+            info.details = {k: v for k, v in {**info.details, **details}.items() if v}
+            info.save()
+
+    def rename_details(self, names: dict[str, str]):
+        # names: old name -> new name
+        for info in self.load_all():
+            if names.keys() & info.details.keys():
+                info.details = {names.get(k, k): v for k, v in info.details.items()}
+                info.save()
 
     # --- unloading / loading frames -------------------------------------------
     def frames_bytes(self, info: ClipInfo) -> int:
@@ -114,6 +146,24 @@ class Library(Store):
         return info
 
     # --- importing ----------------------------------------------------------
+    def add_video(
+        self,
+        src: Path | str,
+        progress: ProgressCallback = ingest.no_progress,
+        cancel: Optional[threading.Event] = None,
+    ) -> ClipInfo:
+        # Add `src` without importing it: just its record and a thumbnail.
+        src = _checked(src)
+        existing = self.find(src)
+        if existing:
+            return existing
+        video = ffmpeg.probe(src)
+        img = ingest.grab_picture(src, (video.duration or 0) / 10)
+        with self._new_folder(src) as work:
+            work.mkdir()
+            ingest.write_thumbnail(img, work / THUMB_FILE)
+            return self._keep(src, work, video, 0, img.shape[1], img.shape[0], video.has_audio)
+
     def import_clip(
         self,
         src: Path | str,
@@ -123,23 +173,15 @@ class Library(Store):
         # Import `src`, or return the existing import (making its frames again
         # if they were unloaded). Runs for a while on big files, so the app
         # calls this from a background thread.
-        src = Path(src).resolve()
-        if not src.is_file():
-            raise ImportFailed(f"File not found: {src}")
+        src = _checked(src)
         existing = self.find(src)
-        if existing:
+        if existing and existing.frame_count:
             return existing if existing.has_frames else self._reload(existing, src, progress, cancel)
-
-        cid = clip_id(src)
-        final = self.root / cid
-        work = self.root / f"{cid}.part"
-        shutil.rmtree(work, ignore_errors=True)
-        shutil.rmtree(final, ignore_errors=True)  # an old-format import
 
         video = ffmpeg.probe(src)
         rate = timebase.snap_frame_rate(video.fps or 25.0)
         has_audio = video.has_audio
-        try:
+        with self._new_folder(src) as work:
             try:
                 count, w, h = ingest.extract(src, work, rate, has_audio, video.duration,
                                              progress, cancel)
@@ -151,23 +193,49 @@ class Library(Store):
                 has_audio = False
                 count, w, h = ingest.extract(src, work, rate, has_audio, video.duration,
                                              progress, cancel)
-            info = ClipInfo(
-                id=cid,
-                name=src.name,
-                source=str(src),
-                frame_rate=str(rate),  # "30000/1001" or "50"
-                frame_count=count,
-                width=w,
-                height=h,
-                has_audio=has_audio,
-                imported_at=datetime.now().isoformat(timespec="microseconds"),  # orders batch imports
-                disk_bytes=folder_bytes(work),
-                folder=str(work),
-            )
-            info.save()
-            work.rename(final)
-        except BaseException:
+            return self._keep(src, work, video, count, w, h, has_audio, existing)
+
+    @contextmanager
+    def _new_folder(self, src: Path):
+        # Somewhere to put a video together; gone afterwards if it failed.
+        work = self.root / f"{clip_id(src)}.part"
+        shutil.rmtree(work, ignore_errors=True)
+        try:
+            yield work
+        finally:
             shutil.rmtree(work, ignore_errors=True)
-            raise
+
+    def _keep(self, src: Path, work: Path, video: ffmpeg.ProbeResult, count: int, w: int, h: int,
+              has_audio: bool, before: Optional[ClipInfo] = None) -> ClipInfo:
+        # Write the record and move the finished folder into the library, in
+        # place of `before` (the same video, added but not imported) if given.
+        final = self.root / clip_id(src)
+        info = ClipInfo(
+            id=final.name,
+            name=src.name,
+            source=str(src),
+            frame_rate=str(timebase.snap_frame_rate(video.fps or 25.0)),  # "30000/1001" or "50"
+            frame_count=count,
+            width=w,
+            height=h,
+            has_audio=has_audio,
+            imported_at=datetime.now().isoformat(timespec="microseconds"),  # orders batch imports
+            taken_at=video.taken_at,
+            length=video.duration or 0.0,
+            tags=before.tags if before else [],
+            details=before.details if before else {},
+            disk_bytes=folder_bytes(work),
+            folder=str(work),
+        )
+        info.save()
+        shutil.rmtree(final, ignore_errors=True)  # `before`, or an old-format import
+        work.rename(final)
         info.folder = str(final)
         return info
+
+
+def _checked(src: Path | str) -> Path:
+    src = Path(src).resolve()
+    if not src.is_file():
+        raise ImportFailed(f"File not found: {src}")
+    return src

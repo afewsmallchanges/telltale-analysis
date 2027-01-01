@@ -74,6 +74,8 @@ class MainWindow(QMainWindow):
         h.newSceneRequested.connect(self.new_scene)
         h.importRequested.connect(self.import_dialog)
         h.importBoardsRequested.connect(self.import_boards_dialog)
+        h.addVideosRequested.connect(self.add_videos_dialog)
+        h.importVideosRequested.connect(self.import_videos)
         h.itemsDeleted.connect(self._items_deleted)
         h.entryChanged.connect(self._update_state)
         h.loadProjectRequested.connect(self.load_project)
@@ -91,6 +93,7 @@ class MainWindow(QMainWindow):
         panel.renameSceneRequested.connect(self._rename_scene)
         panel.deleteSceneRequested.connect(self._delete_scene)
         panel.list.moved.connect(self._scenes_moved)
+        self.player.labelRequested.connect(self._edit_labels)
         panel.saveQuickViewRequested.connect(self.save_quick_view)
 
         self.stack = QStackedWidget()
@@ -122,7 +125,7 @@ class MainWindow(QMainWindow):
 
     def _items(self) -> dict[str, ClipInfo | BoardInfo]:
         # Every clip and board, by id.
-        return {x.id: x for x in self.library.clips() + self.boards.boards() + blank_boards(self.boards)}
+        return {x.id: x for x in self.library.videos() + self.boards.boards() + blank_boards(self.boards)}
 
     # --- menus --------------------------------------------------------------
     def _action(self, menu: QMenu, text: str, slot: Callable[[], object],
@@ -142,6 +145,7 @@ class MainWindow(QMainWindow):
         self._action(file_menu, "&New project…", self.new_project, "Ctrl+N")
         self._action(file_menu, "New &scene", self._new_scene_here, "Ctrl+Shift+N")
         self._action(file_menu, "&Import clips…", self.import_dialog, "Ctrl+I")
+        self._action(file_menu, "Add &videos…", self.add_videos_dialog, "Ctrl+Shift+I")
         self._action(file_menu, "Import &boards…", self.import_boards_dialog, "Ctrl+B")
         self._action(file_menu, "&Open clip…", self.open_dialog, Std.Open)
         file_menu.addSeparator()
@@ -156,13 +160,14 @@ class MainWindow(QMainWindow):
 
         edit_menu = mb.addMenu("&Edit")
         self.act_rename = self._action(edit_menu, "&Rename…", self.home.rename_selected, "F2")
+        self.act_label = self._action(edit_menu, "&Tags and details…", self._edit_labels, "Ctrl+T")
         self.act_delete = self._action(edit_menu, "&Delete", self._delete, "Delete")
         if MACOS:  # a Mac's "delete" key is Backspace
             self.act_delete.setShortcuts([QKeySequence("Delete"), QKeySequence("Backspace")])
         self.act_delete.setToolTip("Player: delete the selected drawing. "
                                    "Scenes tab: delete the selected scenes. "
-                                   "Clips tab: remove the selected clips from the project. "
-                                   "All clips: delete them from the library.")
+                                   "A project's Clips tab: remove the selected clips from the project. "
+                                   "Library and Clips: delete them from the library.")
         edit_menu.addSeparator()
         self.act_select_all = self._action(edit_menu, "Select &all", self.home.select_all, "Ctrl+A")
         edit_menu.addSeparator()
@@ -240,6 +245,7 @@ class MainWindow(QMainWindow):
                                                    or self.home.on_boards()))
         self.act_delete.setEnabled(on_library or self.player.selected_drawing() is not None)
         self.act_select_all.setEnabled(on_library)
+        self.act_label.setEnabled(on_library or isinstance(self.player.active_item(), ClipInfo))
         self.act_library.setEnabled(not on_library)
         self.act_undo_drawing.setEnabled(not on_library and self.player.can_undo())
         self.act_redo_drawing.setEnabled(not on_library and self.player.can_redo())
@@ -390,7 +396,8 @@ class MainWindow(QMainWindow):
     def _ask_open_clip(self, info: ClipInfo):
         # A clip was opened (double-click / Open / Open clip…): ask what to do.
         pid = self._current_project()
-        choice = ask_choice(self, "Open clip", f"What would you like to do with “{info.name}”?",
+        first = "" if info.frame_count else "\n\nIt's imported for frame stepping first."
+        choice = ask_choice(self, "Open clip", f"What would you like to do with “{info.name}”?{first}",
                             ["New scene with this clip" if pid else "Start a new project", "Quick view"])
         if choice == 1:
             self.quick_view(info)
@@ -410,7 +417,7 @@ class MainWindow(QMainWindow):
     def quick_view(self, info: ClipInfo | BoardInfo):
         # Look at a clip or board without a project. Nothing is saved.
         if isinstance(info, ClipInfo) and not info.has_frames:
-            if confirm(self, "Clip not loaded",
+            if not info.frame_count or confirm(self, "Clip not loaded",
                        f"“{info.name}” isn't loaded: its frames were deleted when its project was "
                        "unloaded.\n\nRe-import it from the original video?", default_yes=True):
                 self.ensure_frames([info], lambda: self.quick_view(self.library.get(info.id)),
@@ -441,7 +448,7 @@ class MainWindow(QMainWindow):
 
     def _add_clip_to_view(self, i: int):
         # A view's "+": pick a clip from this project or the full library, or a board.
-        all_clips = self.library.clips()[::-1]  # newest first
+        all_clips = self.library.videos()[::-1]  # newest first
         project = self.projects.get(self.scene_pid) if self.scene_pid else None
         pages = [("Full library", ClipGrid(), all_clips,
                   "The library is empty.\nImport clips first (File → Import clips)."),
@@ -464,7 +471,16 @@ class MainWindow(QMainWindow):
             if project:
                 self.projects.add_clips(project.id, [chosen.id])
             self.player.load(self.library.get(chosen.id), i)
-        self.ensure_frames([chosen], place, "Loading clip")  # if it was unloaded
+        self.ensure_frames([chosen], place, "Loading clip")  # if it's unloaded or not imported
+
+    def _edit_labels(self):
+        # Edit → Tags and details…: the selected clips, or the one in the
+        # player's selected view.
+        item = self.player.active_item()
+        if not self.on_player:
+            self.home.label_selected()
+        elif isinstance(item, ClipInfo):
+            self.home.edit_labels([self.library.get(item.id)])
 
     def _active_clip_changed(self):
         self._update_state()
@@ -550,8 +566,8 @@ class MainWindow(QMainWindow):
 
     def ensure_frames(self, clips: list[ClipInfo], then: Callable[[], object],
                       title: str = "Loading clips"):
-        # Make sure these clips' frames exist, re-importing any that were
-        # unloaded (in the background, with a progress dialog), then call
+        # Make sure these clips' frames exist, importing any that were unloaded
+        # or never imported (in the background, with a progress dialog), then call
         # `then`. Nothing happens if it's cancelled or a clip can't be loaded.
         files = []
         for c in clips:
@@ -563,7 +579,7 @@ class MainWindow(QMainWindow):
                 files.append(src)
         if files:
             # Importing an unloaded clip's original again makes its frames.
-            self._import(files, title, "Re-importing {}…",
+            self._import(files, title, "Preparing {} for frame stepping…",
                          lambda loaded: len(loaded) == len(files) and then())
         else:
             then()
@@ -603,10 +619,11 @@ class MainWindow(QMainWindow):
         return True
 
     def _import(self, files: list[Path], title: str, label: str,
-                then: Callable[[list[ClipInfo]], object]):
+                then: Callable[[list[ClipInfo]], object], add_only: bool = False):
         # Import `files` in the background with a progress dialog (`label`
         # says what's being done to "{}"), then call `then` with the clips
         # imported: fewer than `files` if some failed or it was cancelled.
+        # `add_only`: just add them to the Library page.
         if self._busy():
             return
         self.player.pause()
@@ -619,7 +636,7 @@ class MainWindow(QMainWindow):
         p.setAutoReset(False)
         p.setValue(0)
 
-        worker = self._worker = ImportWorker(self.library, files, self)
+        worker = self._worker = ImportWorker(self.library, files, add_only, self)
         worker.progress.connect(self._import_progress)
         worker.finished.connect(self._import_finished)
         p.canceled.connect(worker.cancel_event.set)
@@ -650,15 +667,31 @@ class MainWindow(QMainWindow):
         if files:
             self.import_paths([Path(f) for f in files])
 
+    def add_videos_dialog(self):
+        files, _ = QFileDialog.getOpenFileNames(self, "Add videos", str(Path.home()), VIDEO_FILTER)
+        if files:
+            self.show_library()
+            self.home.show_videos()
+            self.import_paths([Path(f) for f in files], add_only=True)
+
+    def import_videos(self, videos: list[ClipInfo]):
+        # Library page: make the selected videos into clips.
+        videos = [v for v in videos if not v.has_frames]
+
+        def done():
+            self._status(f"Imported {plural(len(videos), 'clip')}.")
+        self.ensure_frames(videos, done, "Importing clips")
+
     def open_dialog(self):
         file, _ = QFileDialog.getOpenFileName(self, "Open clip", str(Path.home()), VIDEO_FILTER)
         if file:
             self.import_paths([Path(file)], play_after=True)
 
-    def import_paths(self, paths_in: list[Path], play_after: bool = False):
+    def import_paths(self, paths_in: list[Path], play_after: bool = False, add_only: bool = False):
         # Import videos into the library (and into the project being viewed, if
-        # any), and pictures as boards. Folders are expanded to the videos and
-        # pictures directly inside them.
+        # any), and pictures as boards. `add_only`: just add the videos to
+        # the Library page, without importing them as clips. Folders are
+        # expanded to the videos and pictures directly inside them.
         found: list[Path] = []
         for p in paths_in:
             if p.is_dir():
@@ -688,8 +721,12 @@ class MainWindow(QMainWindow):
                 self._show_opened(clips)
             else:
                 where = f" into “{project.name}”" if project else ""
-                self._status(f"Imported {plural(len(clips), 'clip')}{where}.")
-        self._import(files, "Importing clips", "Preparing {} for frame stepping…", done)
+                self._status(f"Added {plural(len(clips), 'video')}." if add_only else
+                             f"Imported {plural(len(clips), 'clip')}{where}.")
+        if add_only:
+            self._import(files, "Adding videos", "Adding {}…", done, add_only=True)
+        else:
+            self._import(files, "Importing clips", "Preparing {} for frame stepping…", done)
 
     # --- boards ---------------------------------------------------------------
     def import_boards_dialog(self):
@@ -760,8 +797,9 @@ class MainWindow(QMainWindow):
     def dropEvent(self, event):
         dropped = [Path(u.toLocalFile()) for u in event.mimeData().urls() if u.isLocalFile()]
         if dropped:
-            # Dropped on the player: show it. Dropped on the library: just import.
-            self.import_paths(dropped, play_after=self.on_player)
+            # Dropped on the player: show it. On Library: add it. Elsewhere: import it.
+            self.import_paths(dropped, play_after=self.on_player,
+                              add_only=not self.on_player and self.home.on_videos())
 
     # --- drawings -----------------------------------------------------------
     def _undo_drawing(self):
@@ -796,7 +834,10 @@ class MainWindow(QMainWindow):
     # --- settings, help, window ---------------------------------------------
     def open_settings(self):
         self.player.pause()
-        SettingsDialog(self).exec()
+        dialog = SettingsDialog(self)
+        dialog.exec()
+        if dialog.renamed_details:
+            self.library.rename_details(dialog.renamed_details)
         self._sync_scheme_actions()  # the colour scheme may have changed there
         self._scheme_changed()       # ...or whether blank boards follow it
         self._refresh_home()

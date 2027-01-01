@@ -17,9 +17,10 @@ from ..core.library import ImportCancelled, Library
 class ImportWorker(QThread):
     progress = Signal(float, str)   # overall 0.0-1.0, label e.g. "2 of 5: start.mp4"
 
-    def __init__(self, library: Library, paths: list[Path], parent=None):
+    def __init__(self, library: Library, paths: list[Path], add_only: bool = False, parent=None):
+        # add_only: just add the videos, without importing them as clips.
         super().__init__(parent)
-        self.library = library
+        self._import = library.add_video if add_only else library.import_clip
         self.paths = paths
         self.cancel_event = threading.Event()
         # The results: read them once it has finished.
@@ -38,7 +39,7 @@ class ImportWorker(QThread):
 
             report(0.0)
             try:
-                self.imported.append(self.library.import_clip(path, report, self.cancel_event))
+                self.imported.append(self._import(path, report, self.cancel_event))
             except ImportCancelled:
                 return
             except Exception as e:  # report and carry on with the next file

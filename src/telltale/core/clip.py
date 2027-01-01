@@ -11,6 +11,9 @@
 # Unloading a project deletes frames/ (by far the biggest part) to save disk
 # space; the rest stays, so the clip still shows in the library and in scene
 # thumbnails. Loading makes frames/ again from the original video.
+#
+# A video that was only added to the library (not imported for frame stepping)
+# has the same record with a frame_count of 0, and no frames/ or audio.m4a.
 
 from __future__ import annotations
 
@@ -40,11 +43,15 @@ class ClipInfo(Record):
     name: str               # original file name, e.g. "start_race3.mp4"
     source: str             # where the original was last seen
     frame_rate: str         # exact, e.g. "30000/1001" or "50"
-    frame_count: int
+    frame_count: int        # 0 = a video that hasn't been imported as a clip
     width: int
     height: int
     has_audio: bool = False
     imported_at: str = ""   # ISO date/time
+    taken_at: str = ""      # when it was filmed, ISO date/time ("" = not looked up yet)
+    length: float = 0.0     # seconds, as the video file says (see duration)
+    tags: list[str] = field(default_factory=list)             # see labels.py
+    details: dict[str, str] = field(default_factory=dict)     # "Wind strength": "15 kts"
     disk_bytes: int = 0     # space used by this clip's folder (0 = not measured yet)
     version: int = FORMAT_VERSION
     # Not saved: where this clip's folder is right now.
@@ -61,7 +68,16 @@ class ClipInfo(Record):
 
     @property
     def duration(self) -> float:
-        return timebase.frame_to_seconds(self.frame_count, self.rate)
+        return timebase.frame_to_seconds(self.frame_count, self.rate) or self.length
+
+    # --- finding it ---------------------------------------------------------
+    @property
+    def source_folder(self) -> str:
+        return str(Path(self.source).parent)
+
+    @property
+    def search_text(self) -> str:
+        return " · ".join([self.name, *self.tags, *(f"{k} {v}" for k, v in self.details.items())])
 
     # --- files --------------------------------------------------------------
     def frame_path(self, n: int) -> Path:
@@ -86,5 +102,5 @@ class ClipInfo(Record):
         return self.frame_path(self.frame_count - 1).is_file()
 
     def check(self):
-        if self.version != FORMAT_VERSION or self.frame_count < 1:
+        if self.version != FORMAT_VERSION or self.frame_count < 0:
             raise ValueError("not a complete, current-version clip")

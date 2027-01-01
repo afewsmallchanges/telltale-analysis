@@ -1,7 +1,8 @@
 # src/telltale/ui/library_screen.py
-# The start screen. Left: "All clips", "Boards", then each project. Right:
-# for a project, its Scenes and Clips tabs; for All clips, every imported
-# clip; for Boards, every imported picture or diagram.
+# The start screen. Left: "Library", "Clips", "Boards", then each project.
+# Right: for a project, its Scenes and Clips tabs; for Library, every video;
+# for Clips, those imported for frame stepping; for Boards, every imported
+# picture or diagram.
 #
 # Clips live once in the shared library; projects only list clip ids, so a
 # clip can be in several projects. Removing a clip from a project keeps it in
@@ -13,6 +14,8 @@
 
 from __future__ import annotations
 
+from datetime import datetime
+from pathlib import Path
 from typing import Optional
 
 from PySide6.QtCore import QPoint, QPointF, QRectF, QSize, Qt, QTimer, Signal
@@ -20,6 +23,7 @@ from PySide6.QtGui import QColor, QIcon, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
+    QComboBox,
     QDialog,
     QDialogButtonBox,
     QHBoxLayout,
@@ -42,15 +46,18 @@ from .. import settings
 from ..core import timebase
 from ..core.boards import BLANKS, BoardInfo, BoardLibrary
 from ..core.clip import ClipInfo
+from ..core.labels import matches
 from ..core.library import Library
 from ..core.projects import MAX_CLIPS_PER_SCENE, Project, ProjectStore, Scene
 from . import theme
 from .dialogs import ask_name, confirm, menu_action
 from .icons import icon
+from .label_dialog import LabelDialog
 
-ALL_CLIPS = "__all__"           # sidebar entry id for "All clips"
+ALL_CLIPS = "__all__"           # sidebar entry id for "Clips"
+VIDEOS = "__videos__"           # sidebar entry id for "Library": every video
 BOARDS = "__boards__"           # sidebar entry id for "Boards"
-LIBRARY_ENTRIES = (ALL_CLIPS, BOARDS)
+LIBRARY_ENTRIES = (VIDEOS, ALL_CLIPS, BOARDS)
 ROLE_ID = Qt.ItemDataRole.UserRole
 
 THUMB_SIZE = QSize(192, 108)    # 16:9 thumbnails
@@ -149,6 +156,29 @@ def blank_boards(library: BoardLibrary) -> list[BoardInfo]:
     follow = settings.appearance.blank_boards_follow
     return [library.blank(added, now if follow else added)
             for added in sorted(BLANKS, key=lambda name: name != now)]
+
+
+# --- sorting clips ------------------------------------------------------------
+
+SORTS = {"all": "All", "name": "File name", "taken": "Date taken",
+         "imported": "Date imported", "folder": "Source folder"}
+
+
+def sort_clips(clips: list[ClipInfo], by: str) -> list[ClipInfo]:
+    # "all" keeps the page's own order. Dates go newest first.
+    if by == "name":
+        return sorted(clips, key=lambda c: c.name.casefold())
+    if by == "folder":
+        return sorted(clips, key=lambda c: (c.source_folder.casefold(), c.name.casefold()))
+    if by == "taken":
+        return sorted(clips, key=lambda c: c.taken_at, reverse=True)
+    if by == "imported":
+        return sorted(clips, key=lambda c: c.imported_at, reverse=True)
+    return clips
+
+
+def short_date(iso: str) -> str:
+    return f"{datetime.fromisoformat(iso):%d %b %Y}" if iso else "date unknown"
 
 
 # --- grids, with a "+" tile ---------------------------------------------------
@@ -264,23 +294,35 @@ class TileGrid(QListWidget):
                 if it.isSelected() and not it.isHidden()]
 
     def filter(self, text: str):
-        text = text.casefold().strip()
         for it in self._tiles():
-            it.setHidden(text not in self._records[it.data(ROLE_ID)].name.casefold())
+            r = self._records[it.data(ROLE_ID)]
+            it.setHidden(not matches(text, getattr(r, "search_text", r.name)))
 
 
 class ClipGrid(TileGrid):
+    sort = "all"     # one of SORTS: what it's sorted by is shown on each clip
+
     def tile(self, c: ClipInfo):
         length = format_duration(c.duration)
-        details = f"{length} · {c.width}×{c.height} · {timebase.format_rate(c.rate)} fps"
-        loaded = c.has_frames
-        return thumb_icon(c), f"{c.name}\n{details if loaded else f'{length} · not loaded'}", (
-            f"<b>{c.name}</b><br>{details}<br>{plural(c.frame_count, 'frame')}"
-            f"{'' if c.has_audio else ' · no audio'}<br>"
-            f"Imported {c.imported_at[:16].replace('T', ' ')}<br>"
-            f"Original: {c.source}"
-            + ("" if loaded else "<br><i>Not loaded: its frames were deleted when its "
-               "project was unloaded. Opening it re-imports them from the original.</i>"))
+        size = f"{c.width}×{c.height} · {timebase.format_rate(c.rate)} fps"
+        sorted_by = {"taken": short_date(c.taken_at), "imported": short_date(c.imported_at),
+                     "folder": Path(c.source).parent.name}.get(self.sort)
+        state = "" if c.has_frames else "not loaded" if c.frame_count else "not imported"
+        labels = ", ".join([*c.tags, *c.details.values()])
+        line = " · ".join(filter(None, [sorted_by, length, state, labels or (not state and size)]))
+        return thumb_icon(c), f"{c.name}\n{line}", "<br>".join(filter(None, [
+            f"<b>{c.name}</b>",
+            f"{length} · {size}{'' if c.has_audio else ' · no audio'}",
+            c.frame_count and plural(c.frame_count, "frame"),
+            c.tags and f"Tags: {', '.join(c.tags)}",
+            *(f"{name}: {value}" for name, value in c.details.items()),
+            c.taken_at and f"Taken {c.taken_at[:16].replace('T', ' ')}",
+            f"{'Imported' if c.frame_count else 'Added'} {c.imported_at[:16].replace('T', ' ')}",
+            f"Original: {c.source}",
+            {"not loaded": "<i>Not loaded: its frames were deleted when its project was "
+                           "unloaded. Opening it re-imports them from the original.</i>",
+             "not imported": "<i>Not imported for frame stepping yet. Opening it does that.</i>",
+             }.get(state)]))
 
 
 class BoardGrid(TileGrid):
@@ -400,7 +442,7 @@ class SceneGrid(TileGrid):
 
 # --- start screen -----------------------------------------------------------
 
-SCENES_TAB, CLIPS_TAB, BOARDS_TAB = range(3)
+SCENES_TAB, CLIPS_TAB, VIDEOS_TAB, BOARDS_TAB = range(4)
 
 
 class LibraryScreen(QWidget):
@@ -414,8 +456,10 @@ class LibraryScreen(QWidget):
     newSceneRequested = Signal(str)          # project id
     importRequested = Signal()
     importBoardsRequested = Signal()
+    addVideosRequested = Signal()
+    importVideosRequested = Signal(list)     # [ClipInfo] to import as clips
     itemsDeleted = Signal(list)              # clip or board ids about to be deleted
-    entryChanged = Signal()                  # a different project / All clips / Boards / tab
+    entryChanged = Signal()                  # a different sidebar entry or tab
     loadProjectRequested = Signal(str)       # project id
     unloadProjectRequested = Signal(str)     # project id
 
@@ -426,11 +470,12 @@ class LibraryScreen(QWidget):
         self.projects = projects
         self.boards = boards
         self._entry: str = settings.ui_value("library/entry", ALL_CLIPS)
-        self._all: list[ClipInfo] = []
+        self._videos: list[ClipInfo] = []        # every video, imported as a clip or not
+        self._all: list[ClipInfo] = []           # the clips
         self._boards: list[BoardInfo] = []
         self._project_list: list[Project] = []
 
-        # Left: All clips + projects
+        # Left: Library, Clips, Boards + projects
         self.sidebar = QListWidget()
         self.sidebar.setIconSize(QSize(18, 18))
         self.sidebar.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
@@ -456,7 +501,16 @@ class LibraryScreen(QWidget):
         self.search.setPlaceholderText("Search")
         self.search.setClearButtonEnabled(True)
         self.search.setMaximumWidth(240)
+        self.search.setToolTip("Clips: finds names, tags and details, such as “tacking 15kts”.\n"
+                               "Also ranges: 12-18kts, >15kts, <10kts.")
         self.search.textChanged.connect(self._filter)
+
+        self.sort_label = QLabel("Sort by:")
+        self.sort_box = QComboBox()
+        for value, label in SORTS.items():
+            self.sort_box.addItem(label, value)
+        self.sort_box.setCurrentIndex(max(0, self.sort_box.findData(settings.ui_value("library/sort", "all"))))
+        self.sort_box.currentIndexChanged.connect(lambda _i: self._sort_changed())
 
         self.new_scene_btn = QPushButton("New scene")
         self.new_scene_btn.setToolTip("Start a new scene in this project")
@@ -468,21 +522,34 @@ class LibraryScreen(QWidget):
         self.import_boards_btn.setToolTip("Import pictures or diagrams (PNG, JPEG, SVG…) "
                                           "to show in scenes and draw on (Ctrl+B)")
         self.import_boards_btn.clicked.connect(lambda: self.importBoardsRequested.emit())
+        self.add_videos_btn = QPushButton("Add videos…")
+        self.add_videos_btn.setToolTip("Add video files without importing them: they take up no\n"
+                                       "space, and you can tag and search them. You can also\n"
+                                       "drag them onto this page.")
+        self.add_videos_btn.clicked.connect(lambda: self.addVideosRequested.emit())
+        self.import_videos_btn = QPushButton("Import as clips")
+        self.import_videos_btn.setToolTip("Prepare the selected videos for frame stepping")
+        self.import_videos_btn.clicked.connect(lambda: self.importVideosRequested.emit(self._selected()))
+        self.label_btn = QPushButton("Tags…")
+        self.label_btn.setToolTip("Tags and details of the selected clips, so you can search for them (Ctrl+T)")
+        self.label_btn.clicked.connect(lambda: self.edit_labels(self._selected()))
         self.add_btn = QPushButton("Add from library…")
-        self.add_btn.setToolTip("Add clips you've already imported to this project")
+        self.add_btn.setToolTip("Add videos from the library to this project")
         self.add_btn.clicked.connect(lambda: self.add_from_library())
         self.open_btn = QPushButton("Open")
         self.open_btn.clicked.connect(lambda: self.open_selected())
 
         top = QHBoxLayout()
         top.addWidget(self.title, 1)
+        top.addWidget(self.sort_label)
+        top.addWidget(self.sort_box)
         top.addWidget(self.search)
-        for b in (self.new_scene_btn, self.import_btn, self.import_boards_btn, self.add_btn,
-                  self.open_btn):
+        for b in (self.new_scene_btn, self.import_btn, self.import_boards_btn, self.add_videos_btn,
+                  self.import_videos_btn, self.add_btn, self.label_btn, self.open_btn):
             top.addWidget(b)
 
-        # A project has Scenes | Clips; All clips and Boards show just their
-        # own tab, with the tab bar hidden.
+        # A project has Scenes | Clips; Library, Clips and Boards show just
+        # their own tab, with the tab bar hidden.
         self.scene_grid = SceneGrid()
         self.scene_grid.opened.connect(lambda scene: self.openScene.emit(self._entry, scene.id))
         self.scene_grid.addClicked.connect(self._new_scene_clicked)
@@ -492,13 +559,18 @@ class LibraryScreen(QWidget):
         self.grid.opened.connect(self.openClip.emit)
         self.grid.addClicked.connect(self.importRequested.emit)
         self.grid.menuRequested.connect(self._grid_menu)
+        self.video_grid = ClipGrid()
+        self.video_grid.opened.connect(self.openClip.emit)
+        self.video_grid.addClicked.connect(self.addVideosRequested.emit)
+        self.video_grid.menuRequested.connect(self._grid_menu)
         self.board_grid = BoardGrid()
         self.board_grid.opened.connect(self.quickView.emit)
         self.board_grid.addClicked.connect(self.importBoardsRequested.emit)
         self.board_grid.menuRequested.connect(self._board_menu)
 
         self.tabs = QTabWidget()
-        for grid, label in ((self.scene_grid, "Scenes"), (self.grid, "Clips"), (self.board_grid, "Boards")):
+        for grid, label in ((self.scene_grid, "Scenes"), (self.grid, "Clips"),
+                            (self.video_grid, "Library"), (self.board_grid, "Boards")):
             grid.itemSelectionChanged.connect(self._update_buttons)
             self.tabs.addTab(grid, label)
         self.tabs.currentChanged.connect(lambda _i: self._tab_changed())
@@ -558,6 +630,9 @@ class LibraryScreen(QWidget):
     def on_boards(self) -> bool:
         return self._entry == BOARDS
 
+    def on_videos(self) -> bool:
+        return self._entry == VIDEOS
+
     def current_project(self) -> Optional[Project]:
         pid = self.current_project_id()
         return next((p for p in self._project_list if p.id == pid), None)
@@ -565,14 +640,20 @@ class LibraryScreen(QWidget):
     def entry_title(self) -> str:
         if self.on_boards():
             return "Boards"
+        if self.on_videos():
+            return "Library"
         p = self.current_project()
-        return p.name if p else "All clips"
+        return p.name if p else "Clips"
 
     def on_scenes_tab(self) -> bool:
         return self.tabs.currentIndex() == SCENES_TAB
 
     def show_boards(self):
         self._set_entry(BOARDS)
+        self.refresh()
+
+    def show_videos(self):
+        self._set_entry(VIDEOS)
         self.refresh()
 
     def select_project(self, pid: str):
@@ -583,7 +664,8 @@ class LibraryScreen(QWidget):
     # --- refreshing ---------------------------------------------------------
     def refresh(self):
         # Re-read the library and projects from disk and redraw.
-        self._all = self.library.clips()
+        self._videos = self.library.videos()
+        self._all = [c for c in self._videos if c.frame_count]
         self._boards = self.boards.boards()
         self._project_list = self.projects.all()
         if self._entry not in LIBRARY_ENTRIES and not self.current_project():
@@ -592,16 +674,23 @@ class LibraryScreen(QWidget):
         self._show_entry()
 
     def _fill_sidebar(self):
-        existing = {c.id for c in self._all}
+        existing = {c.id for c in self._videos}
         sb = self.sidebar
         sb.blockSignals(True)
         sb.clear()
 
-        all_item = QListWidgetItem(f"All clips  ·  {len(self._all)}")
-        all_item.setData(ROLE_ID, ALL_CLIPS)
-        all_item.setToolTip("Every clip you've imported")
-        f = all_item.font()
+        videos_item = QListWidgetItem(f"Library  ·  {len(self._videos)}")
+        videos_item.setData(ROLE_ID, VIDEOS)
+        videos_item.setToolTip("Every video, including ones you've added but not imported as\n"
+                               "clips: tag them here first, then import what you need")
+        f = videos_item.font()
         f.setBold(True)
+        videos_item.setFont(f)
+        sb.addItem(videos_item)
+
+        all_item = QListWidgetItem(f"Clips  ·  {len(self._all)}")
+        all_item.setData(ROLE_ID, ALL_CLIPS)
+        all_item.setToolTip("Every video you've imported for frame stepping")
         all_item.setFont(f)
         sb.addItem(all_item)
 
@@ -622,7 +711,7 @@ class LibraryScreen(QWidget):
         header.setTextAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignBottom)
         sb.addItem(header)
 
-        current = boards_item if self._entry == BOARDS else all_item
+        current = {BOARDS: boards_item, VIDEOS: videos_item}.get(self._entry, all_item)
         for p in self._project_list:
             n_clips = sum(1 for cid in p.clip_ids if cid in existing)
             state = ("Unloaded: its frames were deleted to save space.\n"
@@ -665,12 +754,12 @@ class LibraryScreen(QWidget):
 
     def _show_entry(self):
         project = self.current_project()
-        items = {x.id: x for x in self._all + self._boards + blank_boards(self.boards)}
+        items = {x.id: x for x in self._videos + self._boards + blank_boards(self.boards)}
         if project:
             tabs = (SCENES_TAB, CLIPS_TAB)
             clips = [items[cid] for cid in project.clip_ids if cid in items]
             tip = (f"Import videos into “{project.name}”. You can also drag videos onto the "
-                   "window,\nor use Add from library… for clips you've already imported.")
+                   "window,\nor use Add from library… for videos that are already in it.")
             footer = (f"{plural(len(project.scenes), 'scene')} · {plural(len(clips), 'clip')} · "
                       f"{format_bytes(self.library.total_size(clips))}"
                       + (" · unloaded" if project.unloaded else ""))
@@ -678,14 +767,21 @@ class LibraryScreen(QWidget):
             self.scene_grid.show_records(project.scenes, add=(
                 "New scene", "A scene shows up to 4 clips side by side"))
         else:
-            tabs = (BOARDS_TAB,) if self.on_boards() else (CLIPS_TAB,)
+            tabs = (BOARDS_TAB if self.on_boards() else VIDEOS_TAB if self.on_videos() else CLIPS_TAB,)
             clips = self._all[::-1]  # newest first
             tip = "You can also drag videos onto the window"
             footer = (f"{plural(len(self._boards), 'board')} · {format_bytes(self.boards.total_size(self._boards))}"
                       if self.on_boards() else
+                      f"{plural(len(self._videos), 'video')} · {len(clips)} imported as clips"
+                      if self.on_videos() else
                       f"{plural(len(clips), 'clip')} · {format_bytes(self.library.total_size(clips))}")
             self.scene_grid.show_records([])
-        self.grid.show_records(clips, add=("Import clips…", tip))
+        sort = self.sort_box.currentData()
+        self.grid.sort = self.video_grid.sort = sort
+        self.grid.show_records(sort_clips(clips, sort), add=("Import clips…", tip))
+        self.video_grid.show_records(
+            sort_clips(self._videos[::-1], sort) if self.on_videos() else [],
+            add=("Add videos…", self.add_videos_btn.toolTip()))
         self.board_grid.show_records(self._boards[::-1], add=(
             "Import boards…",
             "Boards are pictures or diagrams — a course map, a start-line plan, a rules\n"
@@ -704,7 +800,7 @@ class LibraryScreen(QWidget):
 
         unloaded = project is not None and project.unloaded
         if unloaded:
-            missing = sum(1 for c in clips if not c.has_frames)
+            missing = sum(1 for c in clips if c.frame_count and not c.has_frames)
             self.unloaded_text.setText(
                 "<b>This project is unloaded.</b> Its clips' frames were deleted to save disk "
                 "space; scenes, sync and drawings are kept. "
@@ -720,18 +816,37 @@ class LibraryScreen(QWidget):
         self.entryChanged.emit()
 
     def _filter(self, text: str):
-        for grid in (self.scene_grid, self.grid, self.board_grid):
+        for grid in (self.scene_grid, self.grid, self.video_grid, self.board_grid):
             grid.filter(text)
+
+    def _sort_changed(self):
+        sort = self.sort_box.currentData()
+        settings.set_ui_value("library/sort", sort)
+        if sort == "taken" and not all(c.taken_at for c in self._videos):
+            QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+            try:
+                self.library.fill_dates()
+            finally:
+                QApplication.restoreOverrideCursor()
+        self.refresh()
 
     def _update_buttons(self):
         project = self.current_project()
         scenes = self.on_scenes_tab()
         boards = self.on_boards()
         self.new_scene_btn.setVisible(scenes)
-        self.import_btn.setVisible(not scenes and not boards)
+        videos = self.on_videos()
+        selected = self._selected()
+        for w in (self.sort_label, self.sort_box, self.label_btn):
+            w.setVisible(not scenes and not boards)
+        self.label_btn.setEnabled(bool(selected))
+        self.add_videos_btn.setVisible(videos)
+        self.import_videos_btn.setVisible(videos)
+        self.import_videos_btn.setEnabled(videos and not all(c.has_frames for c in selected))
+        self.import_btn.setVisible(not scenes and not boards and not videos)
         self.import_boards_btn.setVisible(boards)
         self.add_btn.setVisible(project is not None and not scenes)
-        self.open_btn.setEnabled(bool(self._selected()))
+        self.open_btn.setEnabled(bool(selected))
         self.open_btn.setToolTip("Look at the board and draw on it (not saved)" if boards else "")
 
     # --- opening ------------------------------------------------------------
@@ -750,6 +865,15 @@ class LibraryScreen(QWidget):
     def select_all(self):
         self.tabs.currentWidget().setFocus()
         self.tabs.currentWidget().selectAll()
+
+    # --- tags and details ---------------------------------------------------
+    def edit_labels(self, clips: list[ClipInfo]):
+        if clips and LabelDialog(self.library, clips, self).exec():
+            self.refresh()
+
+    def label_selected(self):
+        if not self.on_scenes_tab() and not self.on_boards():
+            self.edit_labels(self._selected())
 
     # --- clip actions -------------------------------------------------------
     def add_to_project(self, clips: list[ClipInfo], pid: str):
@@ -772,7 +896,7 @@ class LibraryScreen(QWidget):
             if not confirm(self, "Remove from project",
                            f"Remove {what} from this project?\n\n"
                            f"It's also taken out of: {', '.join(s.name for s in used)}.\n"
-                           "The clip stays in the library (All clips)."):
+                           "The clip stays in the library."):
                 return
         self.projects.remove_clips(pid, ids)
         self.refresh()
@@ -800,16 +924,17 @@ class LibraryScreen(QWidget):
         project = self.current_project()
         if not project:
             return
-        available = [c for c in reversed(self._all) if c.id not in project.clip_ids]
+        available = [v for v in reversed(self._videos) if v.id not in project.clip_ids]
         if not available:
             QMessageBox.information(
                 self, "Add from library",
-                "Every imported clip is already in this project." if self._all
-                else "The library is empty. Import some clips first.")
+                "Everything in the library is already in this project." if self._videos
+                else "The library is empty. Add some videos first.")
             return
         dialog = PickerDialog(
-            f"Add clips to “{project.name}”",
-            "Select one or more clips (Ctrl+click or Shift+click for several).",
+            f"Add to “{project.name}”",
+            "Select one or more videos (Ctrl+click or Shift+click for several).\n"
+            "Any not imported yet are imported when you first open them.",
             [("Full library", ClipGrid(), available, "")], several=True, parent=self)
         if dialog.exec() and dialog.chosen:
             self.add_to_project(dialog.chosen, project.id)
@@ -828,7 +953,7 @@ class LibraryScreen(QWidget):
     def delete_selected(self):
         # Edit > Delete: a project if the project list has focus; otherwise
         # the selected scenes, or the selected clips (removed from this
-        # project, or deleted from the library when viewing All clips).
+        # project, or deleted from the library when viewing Library or Clips).
         if self.on_boards():
             self.delete_boards(self._selected())
         elif self.sidebar.hasFocus() and self.current_project_id():
@@ -906,18 +1031,22 @@ class LibraryScreen(QWidget):
         p = self.projects.get(pid or self.current_project_id() or "")
         if p and confirm(self, "Delete project",
                          f"Delete the project “{p.name}” and its {plural(len(p.scenes), 'scene')}?"
-                         "\n\nIts clips stay in the library, under All clips."):
+                         "\n\nIts clips stay in the library."):
             self.projects.delete(p.id)
             self.refresh()
 
     # --- right-click menus --------------------------------------------------
     def _grid_menu(self, pos):
-        clips = self.grid.selected()
+        # For clips, and for videos that aren't imported yet.
+        clips = self._selected()
         here = self.current_project()
         menu = QMenu(self)
 
         if clips:
             these = "this clip" if len(clips) == 1 else "these clips"
+            if not all(c.frame_count for c in clips):
+                menu_action(menu, "Import as a clip" if len(clips) == 1 else "Import as clips",
+                            lambda: self.importVideosRequested.emit(clips))
             if here:
                 menu_action(menu, f"New scene with {these}",
                              lambda: self.newSceneFromClips.emit(here.id, clips),
@@ -927,6 +1056,7 @@ class LibraryScreen(QWidget):
                              lambda: self.newProjectFromClips.emit(clips))
             menu_action(menu, "Quick view", lambda: self.quickView.emit(clips[0]))
             menu.addSeparator()
+            menu_action(menu, "Tags and details…", lambda: self.edit_labels(clips))
             add_menu = menu.addMenu("Add to project")
             for p in self._project_list:
                 if here is None or p.id != here.id:
@@ -939,6 +1069,8 @@ class LibraryScreen(QWidget):
                 menu_action(menu, f"Remove from “{here.name}”", lambda: self.remove_from_project(clips))
             menu.addSeparator()
             menu_action(menu, "Delete from library…", lambda: self.delete_from_library(clips))
+        elif self.on_videos():
+            menu_action(menu, "Add videos…", lambda: self.addVideosRequested.emit())
         else:
             menu_action(menu, "Import clips…", lambda: self.importRequested.emit())
             if here:

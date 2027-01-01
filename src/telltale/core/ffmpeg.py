@@ -11,6 +11,7 @@ import re
 import shutil
 import subprocess
 from dataclasses import dataclass
+from datetime import datetime
 from functools import cache
 from pathlib import Path
 from typing import Optional
@@ -47,6 +48,7 @@ class ProbeResult:
     duration: Optional[float]   # seconds
     fps: Optional[float]        # as FFmpeg reports it, e.g. 29.97
     has_audio: bool
+    taken_at: str               # when it was filmed, ISO date/time
 
 
 def probe(src: Path) -> ProbeResult:
@@ -71,4 +73,15 @@ def probe(src: Path) -> ProbeResult:
         fps = float(m.group(1))
 
     has_audio = any("Audio:" in line for line in err.splitlines() if "Stream #" in line)
-    return ProbeResult(duration, fps, has_audio)
+    return ProbeResult(duration, fps, has_audio, _taken_at(src, err))
+
+
+def _taken_at(src: Path, description: str) -> str:
+    # The date the camera saved in the video, in local time; failing that, the
+    # file's own date. (GoPros save local time but label it UTC.)
+    m = re.search(r"creation_?(?:date|time)\s*:\s*([\d-]+T[\d:]+)\S*?([+-]\d{4}|Z)", description)
+    if m:
+        t = datetime.strptime(m[1] + m[2], "%Y-%m-%dT%H:%M:%S%z")
+        if t.year > 1980:  # cameras with no clock set say 1904 or 1970
+            return (t if "GoPro" in description else t.astimezone()).strftime("%Y-%m-%dT%H:%M:%S")
+    return datetime.fromtimestamp(src.stat().st_mtime).isoformat(timespec="seconds")

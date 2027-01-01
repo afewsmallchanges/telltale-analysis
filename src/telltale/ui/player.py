@@ -64,6 +64,7 @@ def box_style(t: theme.Theme) -> str:
 
 class PlayerScreen(QWidget):
     activeClipChanged = Signal()   # the selected view now shows a different clip (or none)
+    labelRequested = Signal()           # edit the selected view's clip's tags and details
     drawingSelectionChanged = Signal()  # a drawing was selected / deselected
     addClipRequested = Signal(int) # a view's "+" was clicked
     saveRequested = Signal()       # the scene changed (sent after a short pause)
@@ -469,6 +470,8 @@ class PlayerScreen(QWidget):
             menu_action(menu, "Replace…", lambda: self._add_clicked(i))
             menu_action(menu, "Remove board" if pane.board else "Remove clip",
                         lambda: self.remove_item(i))
+            if pane.clip:
+                menu_action(menu, "Tags and details…", self.labelRequested.emit)
         else:
             menu_action(menu, "Add clip or board…", lambda: self._add_clicked(i))
         if self.views_shown > 1:

@@ -106,6 +106,19 @@ def extract(
     return len(frames), img.shape[1], img.shape[0]
 
 
+def grab_picture(src: Path, seconds: float) -> np.ndarray:
+    # One picture from a video, without importing it.
+    for at in (seconds, 0):  # (the length it was worked out from can be wrong)
+        out = subprocess.run(
+            [ffmpeg.ffmpeg_exe(), "-v", "error", "-nostdin", "-ss", f"{at:.3f}", "-i", str(src),
+             "-map", "0:v:0", "-frames:v", "1", "-c:v", "mjpeg", "-q:v", "3",
+             "-pix_fmt", "yuvj420p", "-f", "image2pipe", "-"], capture_output=True)
+        if out.stdout:
+            return cv2.imdecode(np.frombuffer(out.stdout, dtype=np.uint8), cv2.IMREAD_COLOR)
+    raise ImportFailed(f"FFmpeg could not read {src.name}:\n"
+                       + out.stderr.decode(errors="replace").strip()[-1500:])
+
+
 def write_image(path: Path, img: np.ndarray, params: Sequence[int] = ()):
     # (cv2.imwrite can't handle every file name on Windows.)
     ok, buf = cv2.imencode(path.suffix, img, params)
