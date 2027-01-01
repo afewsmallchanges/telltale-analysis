@@ -1,4 +1,7 @@
-# Builds the AppImage, the Flatpak bundle and the Windows installer.
+# Builds the AppImage, the Flatpak bundle, the Windows installer and the macOS
+# disk images. A v* tag also publishes them as a GitHub release, if all of them
+# worked. To try the builds without releasing: Actions tab → Build installers →
+# Run workflow, then download them from the run's page.
 
 name: Build installers
 
@@ -75,10 +78,43 @@ jobs:
           name: windows-installer
           path: dist/*-Setup.exe
 
+  macos:
+    name: macOS (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:   # two builds: OpenCV and FFmpeg come for one kind of Mac at a time
+          - { runner: macos-15, arch: AppleSilicon }
+          - { runner: macos-15-intel, arch: Intel }   # GitHub retires both in November 2027
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v6
+      - uses: actions/setup-python@v6
+        with:
+          python-version: "3.12"
+      - name: Bundle the app with PyInstaller
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install . pyinstaller
+          pyinstaller --noconfirm packaging/telltale.spec
+      - name: Sign it and build the disk image
+        run: bash packaging/macos/build-dmg.sh ${{ matrix.arch }}
+      - name: Check that FFmpeg and the app start
+        run: |
+          "$(find "dist/Telltale Analysis.app" -name "ffmpeg-*" -type f | head -1)" -version
+          "dist/Telltale Analysis.app/Contents/MacOS/telltale" &
+          sleep 20
+          kill $!   # fails if the app has already stopped
+      - uses: actions/upload-artifact@v7
+        with:
+          name: macos-${{ matrix.arch }}
+          path: dist/*.dmg
+          if-no-files-found: error
+
   release:
     name: GitHub Release
     if: startsWith(github.ref, 'refs/tags/v')
-    needs: [appimage, flatpak, windows]
+    needs: [appimage, flatpak, windows, macos]
     runs-on: ubuntu-latest
     permissions:
       contents: write

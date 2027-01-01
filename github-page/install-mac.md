@@ -1,5 +1,5 @@
 ## Mac Installation Instructions
-Telltale Analysis runs on macOS 14 (Sonoma) or newer, on Apple silicon and Intel Macs.
+Telltale Analysis runs on macOS 15 (Sequoia) or newer, on Apple silicon and Intel Macs.
 
 1. Go to the [releases](https://github.com/afewsmallchanges/telltale-analysis/releases) page and open the desired release (usually the latest).
 2. Download the `.dmg` for your Mac:

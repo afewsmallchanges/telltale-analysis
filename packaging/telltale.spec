@@ -88,7 +88,7 @@ if MACOS:
             "CFBundleShortVersionString": VERSION,
             "CFBundleVersion": VERSION,
             "LSApplicationCategoryType": "public.app-category.video",
-            "LSMinimumSystemVersion": "14.0",          # Qt 6.12 (PySide6's Mac wheels) needs Sonoma
+            "LSMinimumSystemVersion": "15.0",          # OpenCV's Mac wheels (5.1) need Sequoia
             "NSHighResolutionCapable": True,
             "NSRequiresAquaSystemAppearance": False,   # follows Dark Mode
             "NSHumanReadableCopyright": "GPL-3.0-or-later",

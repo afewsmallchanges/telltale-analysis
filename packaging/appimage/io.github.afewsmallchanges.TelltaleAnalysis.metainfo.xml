@@ -36,6 +36,21 @@
   </supports>
   <content_rating type="oars-1.1"/>
   <releases>
+    <release version="1.3.0" date="2027-01-02">
+      <description>
+        <p>New in 1.3.0:</p>
+        <ul>
+          <li>Sound during playback, with a mute button and volume for each clip</li>
+          <li>Library: add videos without importing them, and import only the ones you need</li>
+          <li>Tags and details for clips, and searches such as "tacking 15kts"</li>
+          <li>Sort clips by name, date taken, date imported or source folder</li>
+          <li>Laser pointer and eraser tools</li>
+          <li>Blank boards to draw on</li>
+          <li>Drag scenes to change their order</li>
+          <li>First macOS release, for Apple silicon and Intel Macs</li>
+        </ul>
+      </description>
+    </release>
     <release version="1.2.0" date="2026-12-19">
       <description>
         <p>New in 1.2.0:</p>
@@ -46,7 +61,6 @@
           <li>A crop button on every view, and "+" tiles for importing clips and boards and adding scenes</li>
           <li>Undo and redo buttons sized for touchscreens</li>
           <li>Keyboard shortcuts in tabs, and a new tutorial (Help menu)</li>
-          <li>First macOS release</li>
         </ul>
       </description>
     </release>
