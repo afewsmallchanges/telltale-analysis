@@ -182,6 +182,9 @@ can put in a scene next to your clips and draw on.</p>
 <li>Import them from <b>Boards</b> (under All clips) with the <b>+</b> tile, or drag
 picture files onto the window. PNG, JPEG, BMP, WebP, TIFF, GIF and SVG work.</li>
 <li>To put one in a view, click the view's <b>+</b> and choose the <b>Boards</b> tab.</li>
+<li><b>Blank</b>, first in that tab, is an empty board that fills its view: white in the light
+colour scheme, black in the dark one. It changes with the scheme, or keeps the colour
+it was added in (Settings → Appearance).</li>
 <li>Right-click a board in Boards to rename or delete it. Deleting it removes it from
 every scene that uses it.</li>
 </ul>

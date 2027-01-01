@@ -14,6 +14,10 @@
 # Like clips, a board's id comes from the file's contents, so a renamed or
 # moved file is recognised instead of being imported twice.
 #
+# There are also two built-in blank boards, "blank-light" (white) and
+# "blank-dark" (black). They're made when first needed and aren't listed with
+# the imported ones.
+#
 # No Qt in here. OpenCV reads PNG, JPEG, BMP, WebP, TIFF and (OpenCV 4.11+)
 # GIF; for anything else, such as SVG, the app passes a `fallback` reader
 # that uses Qt.
@@ -41,6 +45,7 @@ __all__ = ["BoardInfo", "BoardLibrary", "board_id", "load_image", "IMAGE_EXTENSI
 FORMAT_VERSION = 1
 IMAGE_FILE = "image.png"
 MAX_SIDE = 4096          # longer side, in pixels, after import
+BLANKS = {"light": 255, "dark": 0}   # colour scheme: grey level
 
 IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".bmp", ".webp", ".tif", ".tiff", ".gif", ".svg"}
 
@@ -62,6 +67,10 @@ class BoardInfo(Record):
     version: int = FORMAT_VERSION
     # Not saved: where this board's folder is right now.
     folder: str = field(default="", compare=False)
+
+    @property
+    def is_blank(self) -> bool:
+        return self.id.startswith("blank-")
 
     @property
     def image_path(self) -> Path:
@@ -120,8 +129,18 @@ class BoardLibrary(Store):
     file_id = staticmethod(board_id)
 
     def boards(self) -> list[BoardInfo]:
-        # Every board, oldest first.
-        return sorted(self.load_all(), key=lambda b: b.imported_at)
+        # Every imported board, oldest first.
+        return sorted((b for b in self.load_all() if not b.is_blank),
+                      key=lambda b: b.imported_at)
+
+    def blank(self, added: str, shown: str) -> BoardInfo:
+        # The blank board added in the `added` colour scheme ("light" or
+        # "dark"), looking like the `shown` one. Scenes save its id, so they
+        # always know the colour it was added in.
+        info = self.get(f"blank-{shown}") or self._store(
+            f"blank-{shown}", "Blank", "", np.full((1080, 1920, 3), BLANKS[shown], np.uint8))
+        info.id = f"blank-{added}"
+        return info
 
     def total_size(self, boards: Optional[list[BoardInfo]] = None) -> int:
         return sum(folder_bytes(b.path) for b in (self.boards() if boards is None else boards))
@@ -151,9 +170,9 @@ class BoardLibrary(Store):
             scale = MAX_SIDE / max(w, h)
             bgr = cv2.resize(bgr, (max(1, round(w * scale)), max(1, round(h * scale))),
                              interpolation=cv2.INTER_AREA)
-            h, w = bgr.shape[:2]
+        return self._store(board_id(src), src.stem, str(src), bgr)
 
-        bid = board_id(src)
+    def _store(self, bid: str, name: str, source: str, bgr: np.ndarray) -> BoardInfo:
         final = self.root / bid
         work = self.root / f"{bid}.part"
         shutil.rmtree(work, ignore_errors=True)
@@ -164,10 +183,10 @@ class BoardLibrary(Store):
             write_thumbnail(bgr, work / THUMB_FILE)
             info = BoardInfo(
                 id=bid,
-                name=src.stem,
-                source=str(src),
-                width=w,
-                height=h,
+                name=name,
+                source=source,
+                width=bgr.shape[1],
+                height=bgr.shape[0],
                 imported_at=datetime.now().isoformat(timespec="microseconds"),
                 folder=str(work),
             )

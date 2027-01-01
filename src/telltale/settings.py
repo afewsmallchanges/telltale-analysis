@@ -69,6 +69,7 @@ class DrawingSettings(_Group):
 @dataclass
 class AppearanceSettings(_Group):
     colour_scheme: str = "system"     # "system", "light" or "dark"
+    blank_boards_follow: bool = True  # blank boards change with it (False: keep the colour they were added in)
 
     GROUP: ClassVar[str] = "appearance"
 

@@ -161,12 +161,17 @@ class SettingsDialog(QDialog):
                              "changes when it does.")
         scheme_note.setWordWrap(True)
         scheme_note.setStyleSheet("color: gray;")
+        self.blank_follow = QCheckBox("Blank boards change with the colour scheme")
+        self.blank_follow.setToolTip("On: every blank board is white in the light scheme and "
+                                     "black in the dark one.\nOff: each keeps the colour it "
+                                     "was added in.")
         look_form = QFormLayout()
         look_form.addRow("Colour scheme:", self.scheme)
         look_tab = QWidget()
         look_layout = QVBoxLayout(look_tab)
         look_layout.addLayout(look_form)
         look_layout.addWidget(scheme_note)
+        look_layout.addWidget(self.blank_follow)
         look_layout.addStretch()
 
         # Player tab
@@ -186,14 +191,14 @@ class SettingsDialog(QDialog):
         layout.addWidget(tabs)
         layout.addWidget(buttons)
 
-        self._show(settings.wheel, settings.drawing, self._original_scheme, settings.player)
+        self._show(settings.wheel, settings.drawing, settings.appearance, settings.player)
         self.scheme.currentIndexChanged.connect(lambda _i: theme.apply(self.scheme.currentData()))
         self.direction.currentIndexChanged.connect(self._apply_live)
         for box in (self.per_click, self.touchpad, self.shift, self.jog):
             box.valueChanged.connect(self._apply_live)
 
     def _show(self, wheel: settings.WheelSettings, drawing: settings.DrawingSettings,
-              scheme: str, player: settings.PlayerSettings):
+              appearance: settings.AppearanceSettings, player: settings.PlayerSettings):
         self.direction.setCurrentIndex(0 if wheel.up_is_forward else 1)
         self.per_click.setValue(wheel.frames_per_click)
         self.touchpad.setValue(wheel.touchpad_px_per_frame)
@@ -202,12 +207,13 @@ class SettingsDialog(QDialog):
         self.hold.setValue(drawing.hold_seconds)
         self.thickness.setValue(drawing.line_width)
         self.laser_fade.setValue(drawing.laser_fade_seconds)
-        self.scheme.setCurrentIndex(self.scheme.findData(scheme))
+        self.scheme.setCurrentIndex(max(0, self.scheme.findData(appearance.colour_scheme)))
+        self.blank_follow.setChecked(appearance.blank_boards_follow)
         self.show_counter.setChecked(player.show_counter)
 
     def _restore_defaults(self):
         self._show(settings.WheelSettings(), settings.DrawingSettings(),
-                   settings.AppearanceSettings().colour_scheme, settings.PlayerSettings())
+                   settings.AppearanceSettings(), settings.PlayerSettings())
 
     def _apply_live(self, *_):
         w = settings.wheel
@@ -225,6 +231,7 @@ class SettingsDialog(QDialog):
         settings.drawing.laser_fade_seconds = round(self.laser_fade.value(), 1)
         settings.drawing.save()
         settings.appearance.colour_scheme = self.scheme.currentData()
+        settings.appearance.blank_boards_follow = self.blank_follow.isChecked()
         settings.appearance.save()
         settings.player.show_counter = self.show_counter.isChecked()
         settings.player.save()

@@ -87,7 +87,10 @@ class PaneView(QGraphicsView):
         self._frame_item.setTransformationMode(Qt.TransformationMode.SmoothTransformation)
         self._scene.addItem(self._frame_item)
 
-        theme.on_change(self, lambda t: self.setBackgroundBrush(QColor(t.video_bg)))
+        # A blank board's colour, else None. It fills the whole view, and can
+        # be drawn on everywhere: it has no edges like a video or picture does.
+        self.paper: Optional[str] = None
+        theme.on_change(self, lambda _t: self._update_background())
         self.setFrameShape(QFrame.Shape.NoFrame)
         self.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
         self.setVerticalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
@@ -155,6 +158,8 @@ class PaneView(QGraphicsView):
         # height). The scene, and drawings, are in its pixels whatever size
         # the shown picture was decoded at.
         self._size = size
+        self.paper = None
+        self._update_background()
         self._frame_item.setPixmap(QPixmap())
         self.frame = None
         self._cancel_stroke()
@@ -188,10 +193,39 @@ class PaneView(QGraphicsView):
             return None
         return max(1, round(w * scale)), max(1, round(h * scale))
 
+    def set_paper(self, colour: str):
+        self.paper = colour
+        self._update_background()
+        self.fit()
+
+    def _update_background(self):
+        self.setBackgroundBrush(QColor(self.paper or theme.current().video_bg))
+
     def fit(self):
         if self._size:
-            whole = QRectF(0, 0, *self._size)
-            self.fitInView(self.crop or whole, Qt.AspectRatioMode.KeepAspectRatio)
+            area = self.crop or self._whole()
+            if self.paper:
+                self._scene.setSceneRect(area)
+            self.fitInView(area, Qt.AspectRatioMode.KeepAspectRatio)
+
+    def _whole(self) -> QRectF:
+        # The whole picture. On a blank board, with room for every drawing, so
+        # none is out of sight if it was drawn in a view of another shape. It
+        # grows evenly around the middle, so drawings don't shift about.
+        w, h = self._size
+        dx, dy = w / 2, h / 2
+        if self.paper:
+            for d in self.layer.hold + self.layer.quick:
+                for x, y in d.points:
+                    dx, dy = max(dx, abs(x - w / 2)), max(dy, abs(y - h / 2))
+        return QRectF(w / 2 - dx, h / 2 - dy, 2 * dx, 2 * dy)
+
+    def _drawing_area(self) -> QRectF:
+        # Where you can draw, in video pixels: the picture, or everything in
+        # view on a blank board.
+        if self.paper:
+            return self.mapToScene(self.viewport().rect()).boundingRect()
+        return QRectF(0, 0, *self._size)
 
     def resizeEvent(self, event):
         super().resizeEvent(event)
@@ -249,10 +283,10 @@ class PaneView(QGraphicsView):
         return [p.x(), p.y()]
 
     def _video_point(self, event) -> list:
-        # Where the pointer is, in video pixels (kept inside the picture).
+        # Where the pointer is, in video pixels (kept inside the drawing area).
         x, y = self._scene_xy(event.position().toPoint())
-        w, h = self._size
-        return [min(max(x, 0.0), float(w)), min(max(y, 0.0), float(h))]
+        a = self._drawing_area()
+        return [min(max(x, a.left()), a.right()), min(max(y, a.top()), a.bottom())]
 
     def _tolerance(self) -> float:
         # How close (in video pixels) a click must be to grab a drawing:
@@ -393,7 +427,7 @@ class PaneView(QGraphicsView):
         self._band.hide()
         self._band_origin = None
         self.set_crop_mode(False)
-        area = self.mapToScene(box).boundingRect().intersected(self.sceneRect())
+        area = self.mapToScene(box).boundingRect().intersected(self._drawing_area())
         if min(box.width(), box.height()) > 8 and min(area.width(), area.height()) > 4:
             self.set_crop(area)
         event.accept()
@@ -544,10 +578,7 @@ class VideoPane(QFrame):
         if crop:
             self.view.set_crop(QRectF(*crop))
         if self.board:
-            # A board is one picture: everything on it lives on "frame 0".
-            self.view.set_frame(load_image(item))
-            self.view.frame = 0
-            self.view.layer.set_frame(0, 0)
+            self.show_board(item)
         self.stack.setCurrentWidget(self.view if item else self.placeholder)
 
         self.name.setText(f"{item.name}  (board)" if self.board else item.name if item else "")
@@ -558,6 +589,16 @@ class VideoPane(QFrame):
         self.sync_bar.show_value(0, 0, 0)
         self.sync_label.setText("—")
         self._update_rows()
+
+    def show_board(self, board: BoardInfo):
+        # A board is one picture: everything on it lives on "frame 0".
+        self.item = board
+        img = load_image(board)
+        self.view.set_frame(img)
+        if board.is_blank:
+            self.view.set_paper("#%02x%02x%02x" % tuple(img[0, 0]))
+        self.view.frame = 0
+        self.view.layer.set_frame(0, 0)
 
     def request(self, n: Optional[int]):
         # Start decoding frame n now (on a background thread), so all views

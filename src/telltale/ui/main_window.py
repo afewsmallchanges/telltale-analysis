@@ -35,6 +35,7 @@ from .library_screen import (
     ClipGrid,
     LibraryScreen,
     PickerDialog,
+    blank_boards,
     format_bytes,
     plural,
     scene_icon,
@@ -105,7 +106,7 @@ class MainWindow(QMainWindow):
         # Connected after the menus exist, as it updates them.
         self.stack.currentChanged.connect(lambda _i: self._update_state())
         # The player's Scenes panel thumbnails, redrawn in a new colour scheme
-        theme.on_change(self, lambda _t: self._refresh_scenes_panel(), now=False)
+        theme.on_change(self, lambda _t: self._scheme_changed(), now=False)
         self.show_library()
 
     @property
@@ -121,7 +122,7 @@ class MainWindow(QMainWindow):
 
     def _items(self) -> dict[str, ClipInfo | BoardInfo]:
         # Every clip and board, by id.
-        return {x.id: x for x in self.library.clips() + self.boards.boards()}
+        return {x.id: x for x in self.library.clips() + self.boards.boards() + blank_boards(self.boards)}
 
     # --- menus --------------------------------------------------------------
     def _action(self, menu: QMenu, text: str, slot: Callable[[], object],
@@ -442,8 +443,7 @@ class MainWindow(QMainWindow):
         project = self.projects.get(self.scene_pid) if self.scene_pid else None
         pages = [("Full library", ClipGrid(), all_clips,
                   "The library is empty.\nImport clips first (File → Import clips)."),
-                 ("Boards", BoardGrid(), self.boards.boards()[::-1],
-                  "No boards yet.\nImport pictures or diagrams first (File → Import boards).")]
+                 ("Boards", BoardGrid(), blank_boards(self.boards)[:1] + self.boards.boards()[::-1], "")]
         if project:
             by_id = {c.id: c for c in all_clips}
             pages.insert(0, (f"This project ({project.name})", ClipGrid(),
@@ -796,7 +796,17 @@ class MainWindow(QMainWindow):
         self.player.pause()
         SettingsDialog(self).exec()
         self._sync_scheme_actions()  # the colour scheme may have changed there
+        self._scheme_changed()       # ...or whether blank boards follow it
+        self._refresh_home()
         self.player.update_counter()
+
+    def _scheme_changed(self):
+        # Show blank boards in their colour now, in the views and thumbnails.
+        blanks = {b.id: b for b in blank_boards(self.boards)}
+        for pane in self.player.panes:
+            if pane.board and pane.board.id in blanks:
+                pane.show_board(blanks[pane.board.id])
+        self._refresh_scenes_panel()
 
     def set_colour_scheme(self, mode: str):
         # View → Colour scheme: System / Light / Dark, applied straight away and kept.

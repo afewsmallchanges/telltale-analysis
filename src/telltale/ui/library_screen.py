@@ -39,7 +39,7 @@ from PySide6.QtWidgets import (
 
 from .. import settings
 from ..core import timebase
-from ..core.boards import BoardInfo, BoardLibrary
+from ..core.boards import BLANKS, BoardInfo, BoardLibrary
 from ..core.clip import ClipInfo
 from ..core.library import Library
 from ..core.projects import MAX_CLIPS_PER_SCENE, Project, ProjectStore, Scene
@@ -139,6 +139,15 @@ def scene_icon(scene: Scene, items: dict[str, ClipInfo | BoardInfo]) -> QIcon:
             p.drawText(cell, Qt.AlignmentFlag.AlignCenter, "+")
     p.end()
     return QIcon(pm)
+
+
+def blank_boards(library: BoardLibrary) -> list[BoardInfo]:
+    # The built-in blank boards, the current colour scheme's first. Both look
+    # like the current scheme unless they're set to keep their own colour.
+    now = theme.current().name
+    follow = settings.appearance.blank_boards_follow
+    return [library.blank(added, now if follow else added)
+            for added in sorted(BLANKS, key=lambda name: name != now)]
 
 
 # --- grids, with a "+" tile ---------------------------------------------------
@@ -268,7 +277,8 @@ class BoardGrid(TileGrid):
         return thumb_icon(b), f"{b.name}\n{b.width}×{b.height} · board", (
             f"<b>{b.name}</b><br>{b.width}×{b.height} picture<br>"
             f"Imported {b.imported_at[:16].replace('T', ' ')}<br>"
-            f"Original: {b.source}")
+            f"Original: {b.source}" if b.source else
+            "<b>Blank board</b><br>White in the light colour scheme, black in the dark one")
 
 
 class SceneGrid(TileGrid):
@@ -548,7 +558,7 @@ class LibraryScreen(QWidget):
 
     def _show_entry(self):
         project = self.current_project()
-        items = {x.id: x for x in self._all + self._boards}
+        items = {x.id: x for x in self._all + self._boards + blank_boards(self.boards)}
         if project:
             tabs = (SCENES_TAB, CLIPS_TAB)
             clips = [items[cid] for cid in project.clip_ids if cid in items]
