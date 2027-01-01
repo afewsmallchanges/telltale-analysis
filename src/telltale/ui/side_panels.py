@@ -6,7 +6,6 @@ from __future__ import annotations
 from typing import Optional
 
 from PySide6.QtCore import QSize, Qt, Signal
-from PySide6.QtGui import QIcon
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QButtonGroup,
@@ -14,8 +13,6 @@ from PySide6.QtWidgets import (
     QHBoxLayout,
     QLabel,
     QListView,
-    QListWidget,
-    QListWidgetItem,
     QMenu,
     QPushButton,
     QSizePolicy,
@@ -28,7 +25,7 @@ from . import theme
 from .dialogs import menu_action
 from .icons import set_icon
 from .jog_wheel import JogWheel
-from .library_screen import add_tile_item, is_add_tile, scene_summary
+from .library_screen import ROLE_ID, SceneGrid
 
 PANEL_WIDTH = 190
 TOOL_SIZE = 64
@@ -269,8 +266,8 @@ class ToolsPanel(QWidget):
 
 
 class ScenesPanel(QWidget):
-    # The project's scenes. Click one to open it; the "+" tile at the end
-    # starts a new scene.
+    # The project's scenes. Click one to open it, or drag it to move it; the
+    # "+" tile at the end starts a new scene.
     # In quick view (no project) it offers to save what's on screen as a project.
 
     sceneChosen = Signal(str)
@@ -289,21 +286,18 @@ class ScenesPanel(QWidget):
         theme.styled(self.subtitle, muted_style)
         self.subtitle.setWordWrap(True)
 
-        self.list = QListWidget()
-        self.list.setViewMode(QListView.ViewMode.IconMode)
+        self.list = SceneGrid("Click to open")
         self.list.setFlow(QListView.Flow.TopToBottom)
         self.list.setWrapping(False)
-        self.list.setMovement(QListView.Movement.Static)
-        self.list.setResizeMode(QListView.ResizeMode.Adjust)
         self.list.setIconSize(QSize(160, 90))
         self.list.setGridSize(QSize(174, 136))
-        self.list.setWordWrap(True)
-        self.list.setTextElideMode(Qt.TextElideMode.ElideMiddle)
+        self.list.setUniformItemSizes(False)
         self.list.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self.list.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
-        self.list.itemClicked.connect(self._clicked)
-        self.list.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
-        self.list.customContextMenuRequested.connect(self._menu)
+        self.list.picked.connect(lambda scene: self.sceneChosen.emit(scene.id))
+        self.list.addClicked.connect(self.newSceneRequested.emit)
+        self.list.menuRequested.connect(self._menu)
+        self._current: Optional[str] = None    # the open scene
 
         # Quick view only
         self.quick_note = QLabel("Quick view isn't saved.\nSave it as a project to keep "
@@ -325,46 +319,37 @@ class ScenesPanel(QWidget):
         layout.addStretch(0)
         self.set_quick_view(False)
 
-    def set_scenes(self, project_name: str, scenes: list, current: Optional[str],
-                   icons: dict):
-        # scenes: Scene objects; icons: scene id -> QIcon
+    def set_scenes(self, project_name: str, scenes: list, current: Optional[str], items: dict):
+        # scenes: Scene objects; items: the clips and boards by id
         self.set_quick_view(False)
         self.subtitle.setText(project_name)
-        self.list.clear()
-        for sc in scenes:
-            item = QListWidgetItem(icons.get(sc.id) or QIcon(), f"{sc.name}\n{scene_summary(sc)}")
-            item.setData(Qt.ItemDataRole.UserRole, sc.id)
-            item.setToolTip(f"{sc.name}\nClick to open · right-click to rename or delete")
-            self.list.addItem(item)
-            if sc.id == current:
-                item.setSelected(True)
-                self.list.setCurrentItem(item)
-        self.list.addItem(add_tile_item(self.list.iconSize(), "New scene",
-                                        "Start a new scene in this project"))
-
-    def _clicked(self, item: QListWidgetItem):
-        if is_add_tile(item):
-            self.newSceneRequested.emit()
-        else:
-            self.sceneChosen.emit(item.data(Qt.ItemDataRole.UserRole))
+        self.list.items = items
+        self.list.show_records(scenes, add=("New scene", "Start a new scene in this project"),
+                               select={current})
+        if current != self._current:
+            self._current = current
+            for item in self.list.selectedItems():
+                self.list.scrollToItem(item)
 
     def set_quick_view(self, on: bool):
         self.title.setText("Quick view" if on else "Scenes")
         if on:
             self.subtitle.setText("")
             self.list.clear()
+            self._current = None
         self.list.setVisible(not on)
         self.quick_note.setVisible(on)
         self.save_btn.setVisible(on)
 
     def _menu(self, pos):
-        item = self.list.itemAt(pos)
+        item = self.list.itemAt(self.list.viewport().mapFromGlobal(pos))
         menu = QMenu(self)
-        if item is not None and not is_add_tile(item):
-            sid = item.data(Qt.ItemDataRole.UserRole)
+        if item is not None:
+            sid = item.data(ROLE_ID)
             menu_action(menu, "Open", lambda: self.sceneChosen.emit(sid))
             menu_action(menu, "Rename…", lambda: self.renameSceneRequested.emit(sid))
+            self.list.add_move_actions(menu, sid)
             menu_action(menu, "Delete scene…", lambda: self.deleteSceneRequested.emit(sid))
             menu.addSeparator()
         menu_action(menu, "New scene", self.newSceneRequested.emit)
-        menu.exec(self.list.viewport().mapToGlobal(pos))
+        menu.exec(pos)

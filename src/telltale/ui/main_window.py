@@ -38,7 +38,6 @@ from .library_screen import (
     blank_boards,
     format_bytes,
     plural,
-    scene_icon,
 )
 from .picture_reader import read_picture
 from .player import PlayerScreen
@@ -91,6 +90,7 @@ class MainWindow(QMainWindow):
         panel.newSceneRequested.connect(lambda: self.scene_pid and self.new_scene(self.scene_pid))
         panel.renameSceneRequested.connect(self._rename_scene)
         panel.deleteSceneRequested.connect(self._delete_scene)
+        panel.list.moved.connect(self._scenes_moved)
         panel.saveQuickViewRequested.connect(self.save_quick_view)
 
         self.stack = QStackedWidget()
@@ -347,6 +347,10 @@ class MainWindow(QMainWindow):
         self._refresh_scenes_panel()
         self._update_state()
 
+    def _scenes_moved(self, sids: list[str], before: Optional[str]):
+        self.projects.move_scenes(self.scene_pid, sids, before)
+        self._refresh_scenes_panel()
+
     def _delete_scene(self, sid: str):
         self.player.flush_save()
         self.home.delete_scenes(self.scene_pid, [sid])
@@ -380,9 +384,7 @@ class MainWindow(QMainWindow):
         project = self.projects.get(self.scene_pid)
         if not project:
             return
-        items = self._items()
-        icons = {s.id: scene_icon(s, items) for s in project.scenes}
-        panel.set_scenes(project.name, project.scenes, self.scene_id, icons)
+        panel.set_scenes(project.name, project.scenes, self.scene_id, self._items())
 
     # --- clips into scenes, projects, quick view ----------------------------
     def _ask_open_clip(self, info: ClipInfo):

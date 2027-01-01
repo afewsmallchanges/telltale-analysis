@@ -268,6 +268,16 @@ class ProjectStore(Store):
             s.name = clean_name(name)
         return self._change(pid, rename)
 
+    def move_scenes(self, pid: str, sids: list[str], before: Optional[str] = None) -> Project:
+        # Put scenes `sids` (in the order they're already in) in front of
+        # scene `before`, or last.
+        def move(p: Project):
+            rest = [s for s in p.scenes if s.id not in sids]
+            i = next((i for i, s in enumerate(rest) if s.id == before), len(rest))
+            rest[i:i] = [s for s in p.scenes if s.id in sids]
+            p.scenes = rest
+        return self._change(pid, move)
+
     def delete_scene(self, pid: str, sid: str) -> Project:
         # The scene's clips stay in the project.
         return self._change(pid, lambda p: setattr(

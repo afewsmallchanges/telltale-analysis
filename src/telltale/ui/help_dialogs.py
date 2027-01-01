@@ -112,7 +112,9 @@ part you want to see. Click it again to show the whole picture.</p>
 <p>Settings → Player can show the time and frame number next to the timeline.</p>
 <h3>Scenes panel</h3>
 <p>The scenes of the project are listed on the right: click one to switch to it, or
-the <b>+</b> tile at the end for a new one. Right-click a scene to rename or delete it.</p>
+the <b>+</b> tile at the end for a new one. Drag a scene to change the order, or
+right-click it to move, rename or delete it. You can drag scenes in the project's
+<b>Scenes</b> tab too.</p>
 """),
     ("Drawing", """
 <h3>Tools</h3>

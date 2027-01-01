@@ -15,10 +15,11 @@ from __future__ import annotations
 
 from typing import Optional
 
-from PySide6.QtCore import QPointF, QRectF, QSize, Qt, Signal
+from PySide6.QtCore import QPoint, QPointF, QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QIcon, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (
     QAbstractItemView,
+    QApplication,
     QDialog,
     QDialogButtonBox,
     QHBoxLayout,
@@ -193,6 +194,7 @@ class TileGrid(QListWidget):
     # each looks. It can end with a "+" tile that does the page's main "add"
     # action (import clips, import boards, new scene).
     opened = Signal(object)         # a record was double-clicked / Enter
+    picked = Signal(object)         # a record was clicked
     addClicked = Signal()           # the "+" tile was clicked
     menuRequested = Signal(object)  # right-click (global position)
 
@@ -210,15 +212,21 @@ class TileGrid(QListWidget):
         self._records: dict[str, ClipInfo | BoardInfo | Scene] = {}
         self.itemActivated.connect(
             lambda item: is_add_tile(item) or self.opened.emit(self._records[item.data(ROLE_ID)]))
-        self.itemClicked.connect(lambda item: is_add_tile(item) and self.addClicked.emit())
+        self.itemClicked.connect(
+            lambda item: self.addClicked.emit() if is_add_tile(item)
+            else self.picked.emit(self._records[item.data(ROLE_ID)]))
 
     def tile(self, record) -> tuple[QIcon, str, str]:
         # A record's thumbnail, text and tooltip.
         raise NotImplementedError
 
-    def show_records(self, records: list, add: Optional[tuple[str, str]] = None):
+    def show_records(self, records: list, add: Optional[tuple[str, str]] = None,
+                     select: Optional[set[str]] = None):
         # `add`: the "+" tile's text and tooltip (None: no tile).
-        keep = {r.id for r in self.selected()}
+        # `select`: ids to select (None: keep what's selected).
+        keep = {r.id for r in self.selected()} if select is None else select
+        same = self._records.keys() == {r.id for r in records}
+        scrolled = self.verticalScrollBar().value() if same else 0
         self.clear()
         self._records = {r.id: r for r in records}
         for r in records:
@@ -230,6 +238,9 @@ class TileGrid(QListWidget):
             item.setSelected(r.id in keep)
         if add:
             self.addItem(add_tile_item(self.iconSize(), *add))
+        if scrolled:
+            self.doItemsLayout()  # now, so it can go back to where it was scrolled to
+            self.verticalScrollBar().setValue(scrolled)
 
     def itemAt(self, pos):
         # Right-click menus treat the "+" tile as empty space.
@@ -282,14 +293,109 @@ class BoardGrid(TileGrid):
 
 
 class SceneGrid(TileGrid):
-    def __init__(self, parent=None):
+    # A project's scenes, which can be dragged into another order. It follows
+    # the mouse itself: in an icon view, Qt's own drag and drop only shifts the
+    # pictures about, without changing their order.
+    moved = Signal(list, object)    # scene ids, and the id they now go before (None: last)
+
+    def __init__(self, hint: str = "Double-click to open", parent=None):
         super().__init__(parent)
+        self.hint = hint
         self.items: dict[str, ClipInfo | BoardInfo] = {}   # the libraries, by id
+        self._pressed: Optional[QPoint] = None    # where a scene was pressed
+        self._pos: Optional[QPoint] = None        # where it has been dragged to
+        self._dragged: list[str] = []             # ids of the scenes being dragged
+        self._scroll = QTimer(self)               # scrolls while held near the top or bottom
+        self._scroll.setInterval(30)
+        self._scroll.timeout.connect(self._auto_scroll)
 
     def tile(self, s: Scene):
         names = ", ".join(x.name for x in scene_items(s, self.items) if x) or "no clips yet"
         return scene_icon(s, self.items), f"{s.name}\n{scene_summary(s)}", (
-            f"<b>{s.name}</b><br>{names}<br>Double-click to open")
+            f"<b>{s.name}</b><br>{names}<br>{self.hint} · drag to move")
+
+    def add_move_actions(self, menu: QMenu, sid: str):
+        ids = list(self._records)
+        i = ids.index(sid)
+        back, on = ("up", "down") if self._one_column() else ("left", "right")
+        menu_action(menu, f"Move {back}", lambda: self.moved.emit([sid], ids[i - 1]), i > 0)
+        menu_action(menu, f"Move {on}", lambda: self.moved.emit([sid], (ids + [None])[i + 2]),
+                    i < len(ids) - 1)
+
+    def mousePressEvent(self, event):
+        super().mousePressEvent(event)
+        pos = event.position().toPoint()
+        item = self.itemAt(pos)
+        left = event.button() == Qt.MouseButton.LeftButton
+        self._pressed = pos if left and item and item.isSelected() else None
+
+    def mouseMoveEvent(self, event):
+        if self._pressed is None:
+            super().mouseMoveEvent(event)
+            return
+        pos = event.position().toPoint()
+        if self._pos is None:
+            if (pos - self._pressed).manhattanLength() < QApplication.startDragDistance():
+                return  # might still be a click
+            self._dragged = [s.id for s in self.selected()]
+            self.viewport().setCursor(Qt.CursorShape.ClosedHandCursor)
+            self._scroll.start()
+        self._pos = pos
+        self.viewport().update()
+
+    def mouseReleaseEvent(self, event):
+        self._pressed = None
+        if self._pos is None:
+            super().mouseReleaseEvent(event)
+            return
+        target = self._drop_target()
+        self._pos = None
+        self._scroll.stop()
+        self.viewport().unsetCursor()
+        self.viewport().update()
+        self.moved.emit(self._dragged, target and target.data(ROLE_ID))
+
+    def paintEvent(self, event):
+        super().paintEvent(event)
+        if self._pos is None:
+            return
+        # A line where the scene would go
+        target = self._drop_target()
+        r = self.visualItemRect(target or [it for it in self._tiles() if not it.isHidden()][-1])
+        p = QPainter(self.viewport())
+        p.setPen(QPen(QColor(theme.current().accent), 4))
+        if self._one_column():
+            y = max(2, r.top() - 2) if target else r.bottom() + 2
+            p.drawLine(r.left(), y, r.right(), y)
+        else:
+            x = max(2, r.left() - 2) if target else r.right() + 2
+            p.drawLine(x, r.top(), x, r.bottom())
+        p.end()
+
+    def _one_column(self) -> bool:
+        return self.flow() == QListView.Flow.TopToBottom
+
+    def _drop_target(self) -> Optional[QListWidgetItem]:
+        # The scene that the dragged ones would go in front of (None: last).
+        x, y = self._pos.x(), self._pos.y()
+        for item in self._tiles():
+            r = self.visualItemRect(item)
+            if self._one_column():
+                passed = r.center().y() < y
+            else:
+                passed = r.bottom() < y or (r.top() <= y and r.center().x() < x)
+            if not (passed or item.isHidden() or item.data(ROLE_ID) in self._dragged):
+                return item
+        return None
+
+    def _auto_scroll(self):
+        y, bar = self._pos.y(), self.verticalScrollBar()
+        step = max(1, bar.singleStep() // 10)
+        if y < 30:
+            bar.setValue(bar.value() - step)
+        elif y > self.viewport().height() - 30:
+            bar.setValue(bar.value() + step)
+        self.viewport().update()
 
 
 # --- start screen -----------------------------------------------------------
@@ -381,6 +487,7 @@ class LibraryScreen(QWidget):
         self.scene_grid.opened.connect(lambda scene: self.openScene.emit(self._entry, scene.id))
         self.scene_grid.addClicked.connect(self._new_scene_clicked)
         self.scene_grid.menuRequested.connect(self._scene_menu)
+        self.scene_grid.moved.connect(self._scenes_moved)
         self.grid = ClipGrid()
         self.grid.opened.connect(self.openClip.emit)
         self.grid.addClicked.connect(self.importRequested.emit)
@@ -777,6 +884,10 @@ class LibraryScreen(QWidget):
                 self.projects.delete_scene(pid, s.id)
             self.refresh()
 
+    def _scenes_moved(self, sids: list[str], before: Optional[str]):
+        self.projects.move_scenes(self._entry, sids, before)
+        self.refresh()
+
     # --- projects -----------------------------------------------------------
     def new_project(self, select: bool = True) -> Optional[Project]:
         p = ask_name(self, "New project", "Project name:", self.projects.unique_name(),
@@ -842,6 +953,8 @@ class LibraryScreen(QWidget):
         if scenes:
             menu_action(menu, "Open", lambda: self.openScene.emit(pid, scenes[0].id))
             menu_action(menu, "Rename…", lambda: self.rename_scene(pid, scenes[0].id))
+            if len(scenes) == 1:
+                self.scene_grid.add_move_actions(menu, scenes[0].id)
             menu_action(menu, "Delete scene…" if len(scenes) == 1 else "Delete scenes…",
                          lambda: self.delete_scenes(pid, [s.id for s in scenes]))
             menu.addSeparator()

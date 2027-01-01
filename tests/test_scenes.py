@@ -119,3 +119,19 @@ def test_scenes_saved_before_layouts_get_the_default_layout(store):
     s, t = store.get("older").scenes
     assert (s.rows, s.cols, s.views) == (2, 2, 4)
     assert (t.rows, t.cols, t.views) == (1, 2, 2)          # 3×3 is too many: default for 2
+
+
+def test_move_scenes(store):
+    p = store.create("P")
+    a, b, c, d = (store.create_scene(p.id).id for _ in range(4))
+
+    def order():
+        return [s.id for s in store.get(p.id).scenes]
+    store.move_scenes(p.id, [d], a)
+    assert order() == [d, a, b, c]
+    store.move_scenes(p.id, [d])                # last
+    assert order() == [a, b, c, d]
+    store.move_scenes(p.id, [c, a], d)          # several keep their own order
+    assert order() == [b, a, c, d]
+    store.move_scenes(p.id, ["gone"], a)
+    assert order() == [b, a, c, d]
