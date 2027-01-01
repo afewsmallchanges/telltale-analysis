@@ -5,7 +5,7 @@
 # dark scheme). For the light scheme a copy of each icon is made with INK
 # swapped for the scheme's icon colour, in the app's data folder
 # (cache/icons/<scheme>/). Coloured icons (arrow, bendy…) aren't changed.
-# Icons on top of the video (crop, split) always use the dark-scheme copy.
+# Icons on top of the video (crop, sound, split) always use the dark-scheme copy.
 
 from __future__ import annotations
 
@@ -46,6 +46,6 @@ def icon(name: str, on_video: bool = False) -> QIcon:
     return QIcon(str(icon_path(name, on_video)))
 
 
-def set_icon(button: QAbstractButton, name: str, on_video: bool = False):
+def set_icon(button: QAbstractButton, name: str):
     # Give `button` this icon, and swap it when the colour scheme changes.
-    theme.on_change(button, lambda _t: button.setIcon(icon(name, on_video)))
+    theme.on_change(button, lambda _t: button.setIcon(icon(name)))

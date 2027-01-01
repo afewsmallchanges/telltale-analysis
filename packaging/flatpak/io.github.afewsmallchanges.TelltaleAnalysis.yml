@@ -19,6 +19,7 @@ finish-args:
   - --socket=wayland
   - --socket=fallback-x11
   - --device=dri
+  - --socket=pulseaudio   # the clips' sound
   # Read videos anywhere in your home folder and on USB drives / SD cards.
   # Imported clips are stored inside the app's own folder
   # (~/.var/app/io.github.afewsmallchanges.TelltaleAnalysis/).

@@ -50,6 +50,8 @@ class SceneSlot:
     crop: Optional[list[float]] = None   # zoomed area [x, y, width, height] in video pixels
     drawings: list[Drawing] = field(default_factory=list)  # "Hold" drawings on this view
     board_id: str = field(default="", kw_only=True)        # set instead of clip_id for a board
+    volume: int = field(default=100, kw_only=True)         # the clip's sound here, 0-100
+    muted: bool = field(default=False, kw_only=True)
 
     @property
     def is_board(self) -> bool:

@@ -56,9 +56,10 @@ def build_command(src: Path, dest: Path, rate: Fraction, with_audio: bool, exe: 
             "-start_number", "0",
             str(dest / FRAMES_DIR / FRAME_PATTERN)]
 
-    # Audio -> audio.m4a (kept for real-time playback with sound, later)
+    # Audio -> audio.m4a. Silence is added where there's none (sound can start
+    # later than the picture), so a moment is at the same time in both.
     if with_audio:
-        cmd += ["-map", "0:a:0", "-c:a", "aac", "-b:a", AUDIO_BITRATE,
+        cmd += ["-map", "0:a:0", "-af", "aresample=async=1:first_pts=0", "-c:a", "aac", "-b:a", AUDIO_BITRATE,
                 str(dest / AUDIO_FILE)]
     return cmd
 

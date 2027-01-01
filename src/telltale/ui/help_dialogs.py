@@ -112,6 +112,10 @@ forward one frame, and <b>loop</b>.</li>
 <p>Click the <b>crop</b> button at the top left of a view, then drag a box over the
 part you want to see. Click it again to show the whole picture.</p>
 <p>Settings → Player can show the time and frame number next to the timeline.</p>
+<h3>Sound</h3>
+<p>Each clip has its own <b>speaker</b> button, next to the crop button: click it to
+mute or unmute the clip, and hover over it for its volume. Both are saved with the
+scene. Sound plays at 1× speed only.</p>
 <h3>Scenes panel</h3>
 <p>The scenes of the project are listed on the right: click one to switch to it, or
 the <b>+</b> tile at the end for a new one. Drag a scene to change the order, or

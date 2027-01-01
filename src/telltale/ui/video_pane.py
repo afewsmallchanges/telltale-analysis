@@ -25,6 +25,7 @@ from PySide6.QtWidgets import (
     QLayout,
     QRubberBand,
     QSizePolicy,
+    QSlider,
     QStackedWidget,
     QToolButton,
     QVBoxLayout,
@@ -40,29 +41,65 @@ from .drawing_layer import Z_DRAWINGS, DrawingLayer, make_item
 from . import theme
 from .icons import icon, set_icon
 from .laser import Laser
+from .sound import Sound
 from .wheel import TimelineSlider, WheelStepper
 
 # One colour per pane, used for its border and its sync bar (red, blue, green, amber).
 PANE_COLOURS = ["#e5322d", "#1e9be0", "#3fb950", "#f0a020"]
 
 
-def video_button(parent: QWidget, icon_name: str, px: int) -> tuple[QFrame, QToolButton]:
-    # A button on top of the video, in a see-through dark box (returned first).
-    # It's dark in both colour schemes.
-    box = QFrame(parent)
+def video_button(box: QFrame, icon_name: str, px: int) -> QToolButton:
+    # A button on top of the video, in `box`: an empty frame, which this makes
+    # see-through dark. It's dark in both colour schemes.
     box.setObjectName("videoButton")
     box.setStyleSheet("QFrame#videoButton { background: rgba(0, 0, 0, 150); border-radius: 5px; }")
     b = QToolButton()
-    set_icon(b, icon_name, on_video=True)
+    b.setIcon(icon(icon_name, on_video=True))
     b.setAutoRaise(True)
     b.setIconSize(QSize(px, px))
     b.setFocusPolicy(Qt.FocusPolicy.NoFocus)
-    layout = QHBoxLayout(box)
-    layout.setSizeConstraint(QLayout.SizeConstraint.SetFixedSize)  # the box fits the button
+    layout = QVBoxLayout(box)
+    layout.setSizeConstraint(QLayout.SizeConstraint.SetFixedSize)  # the box fits what's in it
     layout.setContentsMargins(3, 3, 3, 3)
     layout.addWidget(b)
     theme.keep_dark(box, b)
-    return box, b
+    return b
+
+
+class SoundButton(QFrame):
+    # A clip's sound: click to mute or unmute, hover for the volume.
+    changed = Signal()
+
+    def __init__(self, parent: QWidget):
+        super().__init__(parent)
+        self.button = video_button(self, "sound", 20)
+        self.button.clicked.connect(lambda: self.set(self.volume or 100, not self.muted))
+        self.slider = QSlider(Qt.Orientation.Vertical)
+        self.slider.setRange(0, 100)
+        self.slider.setFixedHeight(90)
+        self.slider.setFocusPolicy(Qt.FocusPolicy.NoFocus)
+        self.slider.valueChanged.connect(lambda v: self.set(v, v == 0))
+        theme.keep_dark(self.slider)
+        self.layout().addWidget(self.slider, 0, Qt.AlignmentFlag.AlignHCenter)
+        self.slider.hide()
+        self.set(100, False)
+
+    def set(self, volume: int, muted: bool):
+        self.volume, self.muted = volume, muted
+        self.slider.blockSignals(True)
+        self.slider.setValue(volume)
+        self.slider.blockSignals(False)
+        self.button.setIcon(icon("sound_off" if muted else "sound", on_video=True))
+        self.changed.emit()
+
+    def enterEvent(self, event):
+        self.slider.setVisible(self.button.isEnabled())
+        super().enterEvent(event)
+
+    def leaveEvent(self, event):
+        # (Not sent when moving onto the slider, or while it's being dragged.)
+        self.slider.hide()
+        super().leaveEvent(event)
 
 
 class PaneView(QGraphicsView):
@@ -144,13 +181,16 @@ class PaneView(QGraphicsView):
         self.clear_btn.clicked.connect(lambda: self.clearRequested.emit())
         self.clear_btn.hide()
 
-        # Crop / zoom button, top left of the picture
-        crop_box, self.crop_btn = video_button(self, "crop", 20)
+        # Crop / zoom button, top left of the picture, and the sound next to it
+        crop_box = QFrame(self)
+        self.crop_btn = video_button(crop_box, "crop", 20)
         crop_box.move(8, 8)
         self.crop_btn.setCheckable(True)
         self.crop_btn.setToolTip("Crop / zoom: drag a box over the picture to zoom in.\n"
                                  "Click again to show the whole picture.")
         self.crop_btn.clicked.connect(lambda: self.cropClicked.emit())
+        self.sound_btn = SoundButton(self)
+        self.sound_btn.move(8 + crop_box.sizeHint().width() + 4, 8)
 
     # --- picture ------------------------------------------------------------
     def reset(self, size: Optional[tuple[int, int]] = None):
@@ -456,6 +496,9 @@ class VideoPane(QFrame):
         self.view = PaneView()
         self.view.clicked.connect(self.activated.emit)
         self.view.layer.changed = self.update_clear_button
+        self.sound = Sound(self)
+        self.view.sound_btn.changed.connect(
+            lambda: self.sound.set_volume(self.view.sound_btn.volume, self.view.sound_btn.muted))
         # When the picture's size on screen changes (window resized, zoomed
         # in or out), show the frame again at the new size, once it settles.
         self._resize_timer = QTimer(self)
@@ -567,7 +610,8 @@ class VideoPane(QFrame):
     # --- clip ---------------------------------------------------------------
     def load(self, item: Optional[ClipInfo | BoardInfo] = None,
              source: Optional[FrameSource] = None, crop: Optional[list] = None,
-             saved_drawings: Iterable[drawings.Drawing] = ()):
+             saved_drawings: Iterable[drawings.Drawing] = (),
+             volume: int = 100, muted: bool = False):
         # Show a clip (with its frames, `source`), a board, or nothing (the "+").
         if self.source is not None:
             self.source.close()  # stop decoding the clip shown before
@@ -580,6 +624,14 @@ class VideoPane(QFrame):
         if self.board:
             self.show_board(item)
         self.stack.setCurrentWidget(self.view if item else self.placeholder)
+
+        audio = self.clip.audio_path if self.clip else None
+        self.sound.load(audio)
+        sound_btn = self.view.sound_btn
+        sound_btn.setVisible(self.clip is not None)
+        sound_btn.set(volume, muted or audio is None)
+        sound_btn.button.setEnabled(audio is not None)
+        sound_btn.button.setToolTip("" if audio else "This clip has no sound")
 
         self.name.setText(f"{item.name}  (board)" if self.board else item.name if item else "")
         self.name.setToolTip(item.name if item else "")

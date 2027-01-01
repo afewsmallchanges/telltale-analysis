@@ -3,13 +3,16 @@
 import json
 import random
 import shutil
+import subprocess
 import threading
 from fractions import Fraction
 
+import numpy as np
 import pytest
 from videogen import make_clip, read_index
 
 from telltale.core.clip import FORMAT_VERSION, ClipInfo
+from telltale.core.ffmpeg import ffmpeg_exe
 from telltale.core.frames import FrameSource
 from telltale.core.library import ImportCancelled, ImportFailed, clip_id
 
@@ -113,3 +116,16 @@ def test_bad_files(library, videos):
     with pytest.raises(ImportFailed):
         library.import_clip(junk)
     assert list(library.root.iterdir()) == []
+
+
+def test_sound_that_starts_late_still_lines_up(library, videos):
+    # The picture starts at 0 s, the sound at 1 s, with a beep at 2 s.
+    src = videos / "late.mp4"
+    beep = "aevalsrc='if(between(t,2,2.1),0.8*sin(6283*t),0)':s=48000:d=3"
+    subprocess.run([ffmpeg_exe(), "-y", "-v", "error", "-f", "lavfi", "-i", "testsrc=s=64x64:r=25:d=3",
+                    "-f", "lavfi", "-i", beep, "-af", "atrim=start=1", "-c:v", "mpeg4", "-c:a", "aac", str(src)], check=True)
+    info = library.import_clip(src)
+    sound = subprocess.run([ffmpeg_exe(), "-v", "error", "-i", str(info.audio_path), "-ac", "1",
+                            "-ar", "48000", "-f", "s16le", "-"], check=True, capture_output=True).stdout
+    loud = np.abs(np.frombuffer(sound, "<i2").astype(int)) > 6000
+    assert abs(loud.argmax() / 48000 - 2) < 0.03

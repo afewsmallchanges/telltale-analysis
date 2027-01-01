@@ -3,7 +3,7 @@
 #
 #   +---------+---------------------------+--------------+
 #   | Tools   |  video area: 1-4 views    | Clip Library |
-#   | jog     | [crop] each view  [split] |              |
+#   | jog     | [crop][sound]     [split] |              |
 #   +---------+---------------------------+              |
 #   |transport|  main timeline            |      +       |
 #   +---------+---------------------------+--------------+
@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+import time
 from fractions import Fraction
 from typing import Iterable, Optional
 
@@ -77,6 +78,7 @@ class PlayerScreen(QWidget):
         self.rows, self.cols = 1, 1     # layout of the views
         self.active = 0
         self.speed = 1.0
+        self._due = 0.0                 # playing: when the next frame is due (time.perf_counter)
         self._jog_last: Optional[tuple[int, int]] = None   # (lead view, its position) last shown
         # Timer: mode ("dn" / "up" / "du") and its zero on the scene clock
         self.timer_mode: Optional[str] = None
@@ -131,6 +133,7 @@ class PlayerScreen(QWidget):
             view.stepRequested.connect(self.step)
             view.cropClicked.connect(lambda p=pane: self._crop_clicked(p))
             view.cropChanged.connect(self._changed)
+            view.sound_btn.changed.connect(self._changed)
             view.clearRequested.connect(lambda p=pane: self.clear_view_drawings(p))
             view.contextRequested.connect(lambda pos, p=pane: self._view_menu(p, pos))
             view.selectionChanged.connect(lambda p=pane: self._selection_changed(p))
@@ -151,7 +154,8 @@ class PlayerScreen(QWidget):
 
         # Split button, top right (each view has its own crop button). The
         # layout picker it opens is a window, so it keeps the app's scheme.
-        self.overlay, split_btn = video_button(self.video_area, "split", 18)
+        self.overlay = QFrame(self.video_area)
+        split_btn = video_button(self.overlay, "split", 18)
         split_btn.setToolTip("Split view: compare up to 4 clips")
         split_btn.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
         self.split_menu = QMenu(split_btn)
@@ -308,7 +312,8 @@ class PlayerScreen(QWidget):
         for i, slot in enumerate(scene.slots):
             item = items.get(slot.item_id) if slot else None
             if item is not None:
-                self._show(i, item, Fraction(slot.offset), slot.crop, slot.drawings)
+                self._show(i, item, Fraction(slot.offset), slot.crop, slot.drawings,
+                           slot.volume, slot.muted)
         self.sync.seek(Fraction(scene.time))
         self.active = scene.active
         saved_timer = timer_mod.parse(scene.timer)
@@ -329,6 +334,7 @@ class PlayerScreen(QWidget):
                 slot.board_id = pane.board.id
             elif pane.clip:
                 slot.clip_id, slot.offset = pane.clip.id, str(self.sync.offset(i))
+                slot.volume, slot.muted = pane.view.sound_btn.volume, pane.view.sound_btn.muted
             scene.slots.append(slot if pane.item else None)
         scene.time = str(self.sync.time)
         scene.active = self.active
@@ -370,10 +376,11 @@ class PlayerScreen(QWidget):
         return True
 
     def _show(self, i: int, item: ClipInfo | BoardInfo, offset: Optional[Fraction] = None,
-              crop: Optional[list] = None, saved_drawings: Iterable = ()):
+              crop: Optional[list] = None, saved_drawings: Iterable = (),
+              volume: int = 100, muted: bool = False):
         if isinstance(item, ClipInfo):
             self.sync.load(i, item.rate, item.frame_count, offset)
-            self.panes[i].load(item, FrameSource(item), crop, saved_drawings)
+            self.panes[i].load(item, FrameSource(item), crop, saved_drawings, volume, muted)
             return
         self.sync.unload(i)  # a board has no place on the timeline
         try:
@@ -524,7 +531,8 @@ class PlayerScreen(QWidget):
         self.overlay.move(self.video_area.width() - self.overlay.width() - 6, 6)
         self.overlay.raise_()
         self.timer_badge.adjustSize()
-        self.timer_badge.move(6, 6)
+        sound_btn = self.panes[0].view.sound_btn  # clear of the top left view's buttons
+        self.timer_badge.move(sound_btn.x() + sound_btn.sizeHint().width() + 10, 6)
         self.timer_badge.raise_()
 
     # --- drawing ------------------------------------------------------------
@@ -875,6 +883,7 @@ class PlayerScreen(QWidget):
         self._update_timer(lead)
         self._update_loop(lead)
         self._prefetch(lead)
+        self._update_sound()
         self._changed()
 
     def _prefetch(self, lead: Optional[int]):
@@ -960,8 +969,8 @@ class PlayerScreen(QWidget):
                 self.sync.seek(self.loop.start)  # parked on the loop's end
         elif self.sync.at_end():
             self.sync.to_start()
-        rate = float(self.sync.tracks[lead].rate)
-        self.timer.start(max(1, round(1000 / (rate * self.speed))))
+        self._due = time.perf_counter()
+        self._wait_for_next_frame(lead)
         self._update_play_icon()
         self.refresh()  # after starting, so it decodes ahead for playing
 
@@ -969,6 +978,22 @@ class PlayerScreen(QWidget):
         if self.timer.isActive():
             self.timer.stop()
             self._update_play_icon()
+            self._update_sound()
+
+    def _wait_for_next_frame(self, lead: int):
+        # Frames are due at exact times, so waiting a whole number of
+        # milliseconds doesn't add up to playing too fast or slow (which the
+        # sound would show). If the computer can't keep up, playback slows
+        # down: no frames are skipped.
+        now = time.perf_counter()
+        self._due = max(now, self._due + 1 / (float(self.sync.tracks[lead].rate) * self.speed))
+        self.timer.start(round((self._due - now) * 1000))
+
+    def _update_sound(self):
+        # Each clip's sound plays at normal speed only.
+        on = self.timer.isActive() and self.speed == 1
+        for pane, track in zip(self.panes, self.sync.tracks, strict=True):
+            pane.sound.follow(float(self.sync.time + track.offset) if on and track else None)
 
     def _update_play_icon(self):
         self.btn_play.setIcon(icon("pause" if self.timer.isActive() else "play"))
@@ -985,6 +1010,7 @@ class PlayerScreen(QWidget):
             return
         else:
             self.sync.step(1, lead)
+        self._wait_for_next_frame(lead)
         self.refresh()
 
     def _speed_changed(self, _index):
