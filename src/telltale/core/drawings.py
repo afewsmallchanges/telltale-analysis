@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import math
 import uuid
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any, Optional
 
 from .record import from_known
@@ -222,6 +222,32 @@ def move(d: Drawing, dx: float, dy: float):
     d.points = [[x + dx, y + dy] for x, y in d.points]
 
 
+# --- erasing pen drawings -------------------------------------------------------
+
+def erase(d: Drawing, at: Point, radius: float) -> list[Drawing]:
+    # What's left of a pen drawing once everything within `radius` of `at` is
+    # rubbed out: none, one or more drawings.
+    radius += d.width / 2   # the line's edge and its round ends, not just its middle
+    pieces = [[d.points[0]]]
+    for a, b in zip(d.points, d.points[1:], strict=False):
+        start, end = _inside_circle(a, b, at, radius)
+        if start >= end:
+            pieces[-1].append(b)
+            continue
+        if start > 0:
+            pieces[-1].append(_lerp(a, b, start))
+        pieces.append([_lerp(a, b, end)])
+        if end < 1:
+            pieces[-1].append(b)
+    return [replace(d, points=p, id=new_id()) for p in pieces if len(p) > 1 and _extent(p) > 0]
+
+
+def steps(a: Point, b: Point, size: float) -> list[Point]:
+    # Points on the way from a to b (b included), at most `size` apart.
+    n = max(1, math.ceil(_dist(a, b) / size))
+    return [_lerp(a, b, i / n) for i in range(1, n + 1)]
+
+
 # --- helpers -------------------------------------------------------------------
 
 def _cubic(seg: Segment, t: float) -> Point:
@@ -229,6 +255,20 @@ def _cubic(seg: Segment, t: float) -> Point:
     u = 1 - t
     return [u ** 3 * x0 + 3 * u * u * t * x1 + 3 * u * t * t * x2 + t ** 3 * x3,
             u ** 3 * y0 + 3 * u * u * t * y1 + 3 * u * t * t * y2 + t ** 3 * y3]
+
+
+def _inside_circle(a: Point, b: Point, centre: Point, radius: float) -> tuple[float, float]:
+    # The part of the line a-b inside the circle, as fractions of the way
+    # along it: (start, end), or (0, 0) if none of it is.
+    dx, dy = b[0] - a[0], b[1] - a[1]
+    fx, fy = a[0] - centre[0], a[1] - centre[1]
+    length2 = dx * dx + dy * dy
+    half_b = fx * dx + fy * dy
+    root2 = half_b * half_b - length2 * (fx * fx + fy * fy - radius * radius)
+    if length2 == 0 or root2 <= 0:
+        return 0.0, 0.0
+    root = math.sqrt(root2)
+    return max(0.0, (-half_b - root) / length2), min(1.0, (-half_b + root) / length2)
 
 
 def _polyline_distance(p: Point, pts: list[Point]) -> float:

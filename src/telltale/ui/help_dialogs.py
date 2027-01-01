@@ -134,6 +134,12 @@ every bend of your path), ellipse, or freehand pen.</p>
 show for a short time around it (set in Settings → Drawing).</li>
 </ul>
 <p>On a board, everything stays until you clear it.</p>
+<h3>Eraser</h3>
+<p>Drag it over pen drawings to rub them out. Other drawings aren't affected.</p>
+<ul>
+<li><b>Line</b> removes the whole of any pen line it touches.</li>
+<li><b>Exact</b> removes only what it passes over. Zoom in (crop) for finer work.</li>
+</ul>
 <h3>Laser pointer</h3>
 <p>For pointing something out without drawing on the video. It's never saved, and it
 works while the video plays. Hold the mouse button down over the picture:</p>

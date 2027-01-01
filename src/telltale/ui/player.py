@@ -103,6 +103,7 @@ class PlayerScreen(QWidget):
         self.tools.toolChanged.connect(self._tool_changed)
         self.tools.modeChanged.connect(lambda m: settings.set_ui_value("draw/mode", m))
         self.tools.laserModeChanged.connect(self._laser_mode_changed)
+        self.tools.eraserModeChanged.connect(self._eraser_mode_changed)
         self.tools.colourChanged.connect(self._colour_changed)
         self.tools.styleChanged.connect(self._style_changed)
         self.tools.undoRequested.connect(self.undo_drawing)
@@ -137,8 +138,8 @@ class PlayerScreen(QWidget):
             view.clearRequested.connect(lambda p=pane: self.clear_view_drawings(p))
             view.contextRequested.connect(lambda pos, p=pane: self._view_menu(p, pos))
             view.selectionChanged.connect(lambda p=pane: self._selection_changed(p))
-            view.moveStarted.connect(lambda p=pane: self._push_undo([p]))
-            view.moveFinished.connect(self._changed)
+            view.editStarted.connect(lambda p=pane: self._push_undo([p]))
+            view.editFinished.connect(self._changed)
             view.drawingStarted.connect(self.pause)
             view.drawingFinished.connect(lambda d, p=pane: self._drawing_finished(p, d))
             self.panes.append(pane)
@@ -261,6 +262,7 @@ class PlayerScreen(QWidget):
         self._relayout()
         self.tools.set_mode(settings.ui_value("draw/mode", "quick"))
         self.tools.set_laser_mode(settings.ui_value("draw/laser", "dot"))
+        self.tools.set_eraser_mode(settings.ui_value("draw/eraser", "line"))
         self.tools.set_style(settings.ui_value("draw/style", "solid"))
         self.tools.set_colour(settings.ui_value("draw/colour", "#ff3b30"))
         self.refresh()
@@ -549,6 +551,11 @@ class PlayerScreen(QWidget):
         settings.set_ui_value("draw/laser", mode)
         for pane in self.panes:
             pane.view.laser.mode = mode
+
+    def _eraser_mode_changed(self, mode: str):
+        settings.set_ui_value("draw/eraser", mode)
+        for pane in self.panes:
+            pane.view.eraser_mode = mode
 
     def _colour_changed(self, colour: str):
         settings.set_ui_value("draw/colour", colour)

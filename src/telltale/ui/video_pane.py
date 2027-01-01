@@ -14,7 +14,7 @@ from typing import Iterable, Optional
 
 import numpy as np
 from PySide6.QtCore import QRect, QRectF, QSize, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QImage, QPainter, QPixmap, QTransform
+from PySide6.QtGui import QColor, QCursor, QImage, QPainter, QPen, QPixmap, QTransform
 from PySide6.QtWidgets import (
     QFrame,
     QGraphicsPixmapItem,
@@ -46,6 +46,20 @@ from .wheel import TimelineSlider, WheelStepper
 
 # One colour per pane, used for its border and its sync bar (red, blue, green, amber).
 PANE_COLOURS = ["#e5322d", "#1e9be0", "#3fb950", "#f0a020"]
+ERASER_PX = 24    # the eraser's width on screen (so zooming in makes it finer)
+
+
+def eraser_cursor() -> QCursor:
+    # A ring showing what the eraser covers.
+    picture = QPixmap(ERASER_PX + 4, ERASER_PX + 4)
+    picture.fill(Qt.GlobalColor.transparent)
+    p = QPainter(picture)
+    p.setRenderHint(QPainter.RenderHint.Antialiasing)
+    for colour, width in (("#000000", 3), ("#ffffff", 1.4)):  # shows up on any background
+        p.setPen(QPen(QColor(colour), width))
+        p.drawEllipse(2, 2, ERASER_PX, ERASER_PX)
+    p.end()
+    return QCursor(picture)
 
 
 def video_button(box: QFrame, icon_name: str, px: int) -> QToolButton:
@@ -112,8 +126,8 @@ class PaneView(QGraphicsView):
     clearRequested = Signal()          # its "Clear Drawings" button
     contextRequested = Signal(object)  # right-click (global position)
     selectionChanged = Signal()        # a drawing was selected / deselected here
-    moveStarted = Signal()             # about to move the selected drawing
-    moveFinished = Signal()            # done moving it
+    editStarted = Signal()             # about to move a drawing, or rub something out
+    editFinished = Signal()            # done
     resized = Signal()                 # its size on screen changed
 
     def __init__(self, parent=None):
@@ -150,7 +164,7 @@ class PaneView(QGraphicsView):
         # Drawing
         self.layer = DrawingLayer(self._scene)
         self.laser = Laser(self._scene)
-        self.tool: Optional[str] = None   # "arrow", "line", "ellipse", "pen", "laser"… or None
+        self.tool: Optional[str] = None   # "arrow", "line", "ellipse", "pen", "eraser", "laser"… or None
         self.colour = "#ff3b30"
         self.line_style = "solid"
         self.frame: Optional[int] = None  # clip frame on show (drawings are pinned to it)
@@ -158,6 +172,9 @@ class PaneView(QGraphicsView):
         self._preview = None
         self._drag: Optional[tuple] = None   # a drawing pressed: (start point, its original points)
         self._moving = False                 # ...and dragged since
+        self.eraser_mode = "line"            # "line": whole pen drawings, "exact": what it passes over
+        self._eraser: Optional[list] = None  # where it is, while the button is down
+        self._erased = False                 # ...and has rubbed something out since
         self.setMouseTracking(True)          # hover: show a move cursor over drawings
 
         # Floating "Clear Drawings" button, shown by the pane when there's
@@ -314,7 +331,8 @@ class PaneView(QGraphicsView):
 
     def _update_cursor(self):
         drawing = self.crop_mode or self.tool is not None
-        self.viewport().setCursor(Qt.CursorShape.CrossCursor if drawing else Qt.CursorShape.ArrowCursor)
+        self.viewport().setCursor(eraser_cursor() if self.tool == "eraser" and not self.crop_mode else
+                                  Qt.CursorShape.CrossCursor if drawing else Qt.CursorShape.ArrowCursor)
 
     # --- drawing ------------------------------------------------------------
     def _scene_xy(self, pos) -> list:
@@ -365,8 +383,20 @@ class PaneView(QGraphicsView):
             self._preview.setZValue(Z_DRAWINGS + 1)
             self._scene.addItem(self._preview)
 
+    def _erase(self, event):
+        # Rub out everything from where the eraser was to where it is now.
+        before, self._eraser = self._eraser, self._video_point(event)
+        radius = ERASER_PX / 2 / (self.transform().m11() or 1.0)
+        for point in drawings.steps(before, self._eraser, radius / 2):
+            touched = self.layer.pens_at(point, radius)
+            if touched:
+                if not self._erased:
+                    self._erased = True
+                    self.editStarted.emit()
+                self.layer.erase(touched, point, radius, whole=self.eraser_mode == "line")
+
     def _cancel_stroke(self):
-        self._stroke = None
+        self._stroke = self._eraser = None
         self._show_preview(None)
         self.laser.clear()
 
@@ -392,7 +422,11 @@ class PaneView(QGraphicsView):
             return
         if self.tool and left and self._size is not None:
             self.drawingStarted.emit()
-            self._stroke = [self._video_point(event)]
+            if self.tool == "eraser":
+                self._eraser, self._erased = self._video_point(event), False
+                self._erase(event)
+            else:
+                self._stroke = [self._video_point(event)]
             event.accept()
             return
         if left and self._size is not None:
@@ -420,6 +454,10 @@ class PaneView(QGraphicsView):
             self._band.setGeometry(QRect(self._band_origin, event.position().toPoint()).normalized())
             event.accept()
             return
+        if self._eraser is not None:
+            self._erase(event)
+            event.accept()
+            return
         if self._stroke is not None:
             self._stroke.append(self._video_point(event))
             self._show_preview(self._current_drawing(event))
@@ -432,7 +470,7 @@ class PaneView(QGraphicsView):
             if d is not None and (self._moving or [x, y] != start):
                 if not self._moving:
                     self._moving = True
-                    self.moveStarted.emit()
+                    self.editStarted.emit()
                 d.points = original
                 drawings.move(d, x - start[0], y - start[1])  # (makes new points)
                 self.layer.redraw(d.id)
@@ -449,7 +487,13 @@ class PaneView(QGraphicsView):
         if self._drag is not None:
             self._drag = None
             if self._moving:
-                self.moveFinished.emit()
+                self.editFinished.emit()
+            event.accept()
+            return
+        if self._eraser is not None:
+            self._eraser = None
+            if self._erased:
+                self.editFinished.emit()
             event.accept()
             return
         if self._stroke is not None:

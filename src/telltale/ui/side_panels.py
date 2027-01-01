@@ -52,6 +52,7 @@ TOOLS = [  # (tool id = icon name, tooltip)
     ("ellipse", "Circle / ellipse — drag across it; hold Shift for a circle"),
     ("pen", "Pen — draw freehand"),
     ("laser", "Laser pointer — hold the mouse button down to point something out"),
+    ("eraser", "Eraser — drag over pen drawings to rub them out"),
 ]
 
 
@@ -97,13 +98,14 @@ def _segmented(parent: QWidget, options: list[tuple[str, str, str]], on_pick) ->
 
 
 class ToolsPanel(QWidget):
-    # Drawing tools, Quick | Hold (Dot | Draw for the laser pointer),
-    # Solid | Dashed, colours and the jog wheel.
+    # Drawing tools, Quick | Hold (Dot | Draw for the laser pointer, Line |
+    # Exact for the eraser), Solid | Dashed, colours and the jog wheel.
     # Click a tool to draw with it; click it again to put it down.
 
     toolChanged = Signal(object)    # tool id, or None
     modeChanged = Signal(str)       # "quick" or "hold"
     laserModeChanged = Signal(str)  # "dot" or "draw"
+    eraserModeChanged = Signal(str) # "line" or "exact"
     styleChanged = Signal(str)      # "solid" or "dashed"
     colourChanged = Signal(str)
     undoRequested = Signal()
@@ -155,6 +157,11 @@ class ToolsPanel(QWidget):
             ("draw", "Draw", "Draw: leaves a trail that fades out when you let go.\n"
                              "Press again before it's gone to bring it back and add to it."),
         ], self.set_laser_mode)
+        eraser_modes, self.eraser_buttons = _segmented(self, [
+            ("line", "Line", "Line: removes the whole of any pen line it touches"),
+            ("exact", "Exact", "Exact: removes only what it passes over.\n"
+                               "Zoom in (crop) for finer work."),
+        ], self.set_eraser_mode)
         styles, self.style_buttons = _segmented(self, [
             ("solid", "Solid", "Solid lines"),
             ("dashed", "Dashed", "Dashed lines"),
@@ -213,6 +220,7 @@ class ToolsPanel(QWidget):
         layout.addSpacing(2)
         layout.addLayout(modes)
         layout.addLayout(laser_modes)
+        layout.addLayout(eraser_modes)
         layout.addLayout(styles)
         layout.addLayout(colours)
         layout.addLayout(history)
@@ -228,14 +236,14 @@ class ToolsPanel(QWidget):
         self.tool = tool
         for t, b in self.tool_buttons.items():
             b.setChecked(t == tool)
-        # The laser has its own modes in place of Quick | Hold, and is always solid.
-        laser = tool == "laser"
-        for b in self.mode_buttons.values():
-            b.setVisible(not laser)
-        for b in self.laser_buttons.values():
-            b.setVisible(laser)
+        # The laser and the eraser have their own modes in place of Quick |
+        # Hold, and no Solid | Dashed.
+        own_modes = {"laser": self.laser_buttons, "eraser": self.eraser_buttons}
+        for name, buttons in [(None, self.mode_buttons), *own_modes.items()]:
+            for b in buttons.values():
+                b.setVisible(name == (tool if tool in own_modes else None))
         for b in self.style_buttons.values():
-            b.setEnabled(not laser)
+            b.setEnabled(tool not in own_modes)
         self.toolChanged.emit(tool)
 
     def set_mode(self, mode: str):
@@ -247,6 +255,11 @@ class ToolsPanel(QWidget):
         mode = mode if mode in self.laser_buttons else "dot"
         self.laser_buttons[mode].setChecked(True)
         self.laserModeChanged.emit(mode)
+
+    def set_eraser_mode(self, mode: str):
+        mode = mode if mode in self.eraser_buttons else "line"
+        self.eraser_buttons[mode].setChecked(True)
+        self.eraserModeChanged.emit(mode)
 
     def set_style(self, style: str):
         self.style = style if style in self.style_buttons else "solid"

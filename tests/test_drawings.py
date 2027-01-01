@@ -3,6 +3,8 @@
 import json
 import math
 
+import cv2
+import numpy as np
 import pytest
 
 from telltale.core import drawings
@@ -155,3 +157,40 @@ def test_moving_shifts_every_point():
     drawings.move(d, 15, -7)
     assert d.points == [[x + 15, y - 7] for x, y in before]
     assert drawings.hit(d, [before[3][0] + 15, before[3][1] - 7], tolerance=1)
+
+
+def test_eraser_cuts_a_pen_line_exactly():
+    line = Drawing("pen", 3, [[0, 0], [100, 0]], "#0a84ff", 4.0)
+    left = drawings.erase(line, [50, 0], 10)
+    # Gap: the eraser's width plus the line's round ends (half its width each)
+    assert [d.points for d in left] == [[[0, 0], [38, 0]], [[62, 0], [100, 0]]]
+    assert all((d.kind, d.frame, d.colour, d.width) == ("pen", 3, "#0a84ff", 4.0) for d in left)
+    assert len({line.id, *(d.id for d in left)}) == 3
+
+    assert [d.points for d in drawings.erase(line, [0, 0], 10)] == [[[12, 0], [100, 0]]]   # an end
+    assert [d.points for d in drawings.erase(line, [50, 30], 10)] == [[[0, 0], [100, 0]]]  # a miss
+    assert drawings.erase(Drawing("pen", 0, [[0, 0], [3, 0], [6, 2]]), [3, 0], 10) == []   # all of it
+
+
+def test_eraser_leaves_what_it_didnt_pass_over():
+    # A scribble, with the eraser dragged through it, compared as pixels
+    # (drawn 4 times larger, so rounding doesn't matter).
+    scribble = [[150 + 100 * math.sin(i / 9), 20 + i * 1.3] for i in range(200)]
+    path = [[20, 30], [280, 150], [60, 260]]
+
+    def paint(lines, width):
+        img = np.zeros((1200, 1200), np.uint8)
+        for points in lines:
+            cv2.polylines(img, [(np.array(points) * 64).round().astype(np.int32)], False, 255,
+                          width * 4, cv2.LINE_8, 4)
+        return img > 0
+
+    left = [Drawing("pen", 0, scribble, width=6.0)]
+    for start, end in zip(path, path[1:], strict=False):
+        for at in drawings.steps(start, end, 6):
+            left = [piece for d in left for piece in drawings.erase(d, at, 12)]
+    before, after = paint([scribble], 6), paint([d.points for d in left], 6)
+    under = paint([path], 23)             # the eraser is 24 wide
+    beyond = ~paint([path], 24 + 12 + 1)  # further from it than the line is thick
+    assert (before & under).any() and not (after & under).any()
+    assert not (before & ~after & beyond).any()

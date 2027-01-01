@@ -157,6 +157,19 @@ class DrawingLayer:
         self.quick = [d for d in self.quick if d.id != did]
         self._sync()
 
+    def pens_at(self, point: list, radius: float) -> set[str]:
+        # The pen drawings on show that an eraser of this size touches. (Just
+        # inside its edge, which is where a line it has already cut ends.)
+        return {d.id for d in self.visible()
+                if d.kind == "pen" and drawings.hit(d, point, radius * 0.95)}
+
+    def erase(self, ids: set[str], point: list, radius: float, whole: bool):
+        # Remove these pen drawings, or only what's under the eraser.
+        for group in (self.hold, self.quick):
+            group[:] = [left for d in group for left in (
+                [d] if d.id not in ids else [] if whole else drawings.erase(d, point, radius))]
+        self._sync()
+
     def clear_visible(self):
         # "Clear": remove everything showing now.
         showing = {d.id for d in self.visible()}
