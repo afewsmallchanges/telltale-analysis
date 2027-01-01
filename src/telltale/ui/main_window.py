@@ -458,8 +458,8 @@ class MainWindow(QMainWindow):
             pages.insert(0, (f"This project ({project.name})", ClipGrid(),
                              [by_id[cid] for cid in project.clip_ids if cid in by_id],
                              "This project has no clips yet.\nPick one from the Full library tab."))
-        dialog = PickerDialog("Add a clip or board", "Choose a clip or board to show in this view.",
-                              pages, parent=self)
+        dialog = PickerDialog(self.library, "Add a clip or board",
+                              "Choose a clip or board to show in this view.", pages, parent=self)
         if not dialog.exec():
             return
         chosen = dialog.chosen[0]

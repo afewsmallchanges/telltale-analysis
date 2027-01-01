@@ -229,7 +229,8 @@ then import just the clips you need: select them and click <b>Import as clips</b
 open one. Tags and details stay with it.</p>
 <h3>Sorting</h3>
 <p><b>Sort by</b> puts clips in order of file name, date taken, date imported or source
-folder. <b>All</b> is the page's own order.</p>
+folder. Dates and folders have dividers between them. <b>All</b> is the page's own
+order. You can sort in the window for adding a clip to a view or project, too.</p>
 """),
     ("Saving space", """
 <h3>Unloading projects</h3>

@@ -15,11 +15,10 @@
 from __future__ import annotations
 
 from datetime import datetime
-from pathlib import Path
 from typing import Optional
 
 from PySide6.QtCore import QPoint, QPointF, QRectF, QSize, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QIcon, QPainter, QPen, QPixmap
+from PySide6.QtGui import QColor, QFont, QIcon, QPainter, QPen, QPixmap
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QApplication,
@@ -37,6 +36,7 @@ from PySide6.QtWidgets import (
     QPushButton,
     QSplitter,
     QStackedWidget,
+    QStyledItemDelegate,
     QTabWidget,
     QVBoxLayout,
     QWidget,
@@ -59,6 +59,7 @@ VIDEOS = "__videos__"           # sidebar entry id for "Library": every video
 BOARDS = "__boards__"           # sidebar entry id for "Boards"
 LIBRARY_ENTRIES = (VIDEOS, ALL_CLIPS, BOARDS)
 ROLE_ID = Qt.ItemDataRole.UserRole
+DIVIDER = "divider"             # the ROLE_ID of a divider between tiles
 
 THUMB_SIZE = QSize(192, 108)    # 16:9 thumbnails
 GRID_SIZE = QSize(216, 172)     # thumbnail + two lines of text
@@ -169,7 +170,8 @@ def sort_clips(clips: list[ClipInfo], by: str) -> list[ClipInfo]:
     if by == "name":
         return sorted(clips, key=lambda c: c.name.casefold())
     if by == "folder":
-        return sorted(clips, key=lambda c: (c.source_folder.casefold(), c.name.casefold()))
+        return sorted(clips, key=lambda c: (c.source_folder.casefold(), c.source_folder,
+                                             c.name.casefold()))
     if by == "taken":
         return sorted(clips, key=lambda c: c.taken_at, reverse=True)
     if by == "imported":
@@ -177,8 +179,39 @@ def sort_clips(clips: list[ClipInfo], by: str) -> list[ClipInfo]:
     return clips
 
 
-def short_date(iso: str) -> str:
-    return f"{datetime.fromisoformat(iso):%d %b %Y}" if iso else "date unknown"
+def sort_heading(c: ClipInfo, by: str) -> str:
+    # What the divider above this clip says ("": this sort has no dividers).
+    if by == "folder":
+        return c.source_folder
+    if by not in ("taken", "imported"):
+        return ""
+    iso = c.taken_at if by == "taken" else c.imported_at
+    if not iso:
+        return "Date unknown"
+    day = datetime.fromisoformat(iso)
+    return f"{day:%A} {day.day} {day:%B %Y}"
+
+
+class SortBox(QComboBox):
+    # Picks one of SORTS. The choice is remembered, under `key`.
+    changed = Signal()
+
+    def __init__(self, library: Library, key: str):
+        super().__init__()
+        for value, label in SORTS.items():
+            self.addItem(label, value)
+        self.setCurrentIndex(max(0, self.findData(settings.ui_value(key, "all"))))
+        self.currentIndexChanged.connect(lambda _i: self._picked(library, key))
+
+    def _picked(self, library: Library, key: str):
+        settings.set_ui_value(key, self.currentData())
+        if self.currentData() == "taken":
+            QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+            try:
+                library.fill_dates()
+            finally:
+                QApplication.restoreOverrideCursor()
+        self.changed.emit()
 
 
 # --- grids, with a "+" tile ---------------------------------------------------
@@ -207,7 +240,7 @@ def add_tile_icon(size: QSize) -> QIcon:
 
 def add_tile_item(icon_size: QSize, text: str, tip: str = "") -> QListWidgetItem:
     # The "+" tile: last in a grid, can't be selected; clicking it adds. It
-    # has no ROLE_ID, unlike the others.
+    # has no ROLE_ID.
     item = QListWidgetItem(add_tile_icon(icon_size), text)
     item.setFlags(Qt.ItemFlag.ItemIsEnabled)
     item.setForeground(QColor(theme.current().add))
@@ -215,14 +248,39 @@ def add_tile_item(icon_size: QSize, text: str, tip: str = "") -> QListWidgetItem
     return item
 
 
-def is_add_tile(item: Optional[QListWidgetItem]) -> bool:
-    return item is not None and item.data(ROLE_ID) is None
+class DividerDelegate(QStyledItemDelegate):
+    # Draws a grid's dividers: a heading, then a line to the right-hand edge.
+    # Being as wide as the grid, each gets a row to itself.
+    def sizeHint(self, option, index):
+        if index.data(ROLE_ID) != DIVIDER:
+            return super().sizeHint(option, index)
+        return QSize(self.parent().maximumViewportSize().width() - 24, 36)  # 24: a scroll bar fits
+
+    def paint(self, p, option, index):
+        if index.data(ROLE_ID) != DIVIDER:
+            super().paint(p, option, index)
+            return
+        t = theme.current()
+        area = option.rect.adjusted(12, 6, 0, 0)
+        p.save()
+        font = QFont(option.font)
+        font.setBold(True)
+        p.setFont(font)
+        p.setPen(QColor(t.text))
+        text = p.fontMetrics().elidedText(index.data(), Qt.TextElideMode.ElideMiddle, area.width())
+        p.drawText(area, Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignVCenter, text)
+        x, y = area.left() + p.fontMetrics().horizontalAdvance(text) + 12, area.center().y()
+        if x < area.right():
+            p.setPen(QColor(t.border))
+            p.drawLine(x, y, area.right(), y)
+        p.restore()
 
 
 class TileGrid(QListWidget):
     # Thumbnail grid of records (clips, boards or scenes); a subclass says how
     # each looks. It can end with a "+" tile that does the page's main "add"
-    # action (import clips, import boards, new scene).
+    # action (import clips, import boards, new scene), and be split up by
+    # dividers (see heading).
     opened = Signal(object)         # a record was double-clicked / Enter
     picked = Signal(object)         # a record was clicked
     addClicked = Signal()           # the "+" tile was clicked
@@ -241,14 +299,18 @@ class TileGrid(QListWidget):
         self.setSelectionMode(QAbstractItemView.SelectionMode.ExtendedSelection)
         self._records: dict[str, ClipInfo | BoardInfo | Scene] = {}
         self.itemActivated.connect(
-            lambda item: is_add_tile(item) or self.opened.emit(self._records[item.data(ROLE_ID)]))
+            lambda item: self._is_tile(item) and self.opened.emit(self._records[item.data(ROLE_ID)]))
         self.itemClicked.connect(
-            lambda item: self.addClicked.emit() if is_add_tile(item)
-            else self.picked.emit(self._records[item.data(ROLE_ID)]))
+            lambda item: self.picked.emit(self._records[item.data(ROLE_ID)]) if self._is_tile(item)
+            else item.data(ROLE_ID) != DIVIDER and self.addClicked.emit())
 
     def tile(self, record) -> tuple[QIcon, str, str]:
         # A record's thumbnail, text and tooltip.
         raise NotImplementedError
+
+    def heading(self, record) -> str:
+        # A divider saying this goes in wherever it changes ("": none).
+        return ""
 
     def show_records(self, records: list, add: Optional[tuple[str, str]] = None,
                      select: Optional[set[str]] = None):
@@ -259,23 +321,36 @@ class TileGrid(QListWidget):
         scrolled = self.verticalScrollBar().value() if same else 0
         self.clear()
         self._records = {r.id: r for r in records}
+        heading = ""
         for r in records:
+            if self.heading(r) != heading:
+                heading = self.heading(r)
+                divider = QListWidgetItem(heading)
+                divider.setData(ROLE_ID, DIVIDER)
+                divider.setFlags(Qt.ItemFlag.NoItemFlags)
+                self.addItem(divider)
             picture, text, tip = self.tile(r)
             item = QListWidgetItem(picture, text)
             item.setData(ROLE_ID, r.id)
             item.setToolTip(tip)
-            self.addItem(item)
+            self._add_tile(item)
             item.setSelected(r.id in keep)
         if add:
-            self.addItem(add_tile_item(self.iconSize(), *add))
+            self._add_tile(add_tile_item(self.iconSize(), *add))
         if scrolled:
             self.doItemsLayout()  # now, so it can go back to where it was scrolled to
             self.verticalScrollBar().setValue(scrolled)
 
+    def _add_tile(self, item: QListWidgetItem):
+        if not self.gridSize().isValid():  # the tile has to keep to the grid itself
+            item.setSizeHint(GRID_SIZE)
+            item.setTextAlignment(Qt.AlignmentFlag.AlignHCenter | Qt.AlignmentFlag.AlignTop)
+        self.addItem(item)
+
     def itemAt(self, pos):
-        # Right-click menus treat the "+" tile as empty space.
+        # Right-click menus treat the "+" tile and dividers as empty space.
         item = super().itemAt(pos)
-        return None if is_add_tile(item) else item
+        return item if self._is_tile(item) else None
 
     def contextMenuEvent(self, event):
         item = self.itemAt(event.pos())
@@ -284,9 +359,12 @@ class TileGrid(QListWidget):
             item.setSelected(True)
         self.menuRequested.emit(event.globalPos())
 
+    def _is_tile(self, item: Optional[QListWidgetItem]) -> bool:
+        # A record's tile: not the "+" or a divider.
+        return item is not None and item.data(ROLE_ID) in self._records
+
     def _tiles(self) -> list[QListWidgetItem]:
-        items = (self.item(i) for i in range(self.count()))
-        return [it for it in items if not is_add_tile(it)]
+        return [it for it in map(self.item, range(self.count())) if self._is_tile(it)]
 
     def selected(self) -> list:
         # The selected records, in grid order (not click order).
@@ -294,22 +372,45 @@ class TileGrid(QListWidget):
                 if it.isSelected() and not it.isHidden()]
 
     def filter(self, text: str):
-        for it in self._tiles():
-            r = self._records[it.data(ROLE_ID)]
-            it.setHidden(not matches(text, getattr(r, "search_text", r.name)))
+        divider = None
+        for it in map(self.item, range(self.count())):
+            if it.data(ROLE_ID) == DIVIDER:
+                divider = it
+                divider.setHidden(True)  # until something under it is found
+            elif self._is_tile(it):
+                r = self._records[it.data(ROLE_ID)]
+                found = matches(text, getattr(r, "search_text", r.name))
+                it.setHidden(not found)
+                if found and divider:
+                    divider.setHidden(False)
 
 
 class ClipGrid(TileGrid):
-    sort = "all"     # one of SORTS: what it's sorted by is shown on each clip
+    def __init__(self, parent=None):
+        super().__init__(parent)
+        self.sort = "all"       # one of SORTS: decides the dividers
+        self.setItemDelegate(DividerDelegate(self))
+
+    def set_sort(self, sort: str):
+        if sort == self.sort:
+            return
+        self.sort = sort
+        # Qt's grid gives every item the same room, so dividers need it off.
+        divided = sort in ("taken", "imported", "folder")
+        self.setGridSize(QSize() if divided else GRID_SIZE)
+        self.setUniformItemSizes(not divided)
+
+    def heading(self, c: ClipInfo) -> str:
+        return sort_heading(c, self.sort)
 
     def tile(self, c: ClipInfo):
         length = format_duration(c.duration)
         size = f"{c.width}×{c.height} · {timebase.format_rate(c.rate)} fps"
-        sorted_by = {"taken": short_date(c.taken_at), "imported": short_date(c.imported_at),
-                     "folder": Path(c.source).parent.name}.get(self.sort)
+        # Under a date: the time it was taken or imported
+        time = {"taken": c.taken_at, "imported": c.imported_at}.get(self.sort, "")[11:16]
         state = "" if c.has_frames else "not loaded" if c.frame_count else "not imported"
         labels = ", ".join([*c.tags, *c.details.values()])
-        line = " · ".join(filter(None, [sorted_by, length, state, labels or (not state and size)]))
+        line = " · ".join(filter(None, [time, length, state, labels or (not state and size)]))
         return thumb_icon(c), f"{c.name}\n{line}", "<br>".join(filter(None, [
             f"<b>{c.name}</b>",
             f"{length} · {size}{'' if c.has_audio else ' · no audio'}",
@@ -506,11 +607,8 @@ class LibraryScreen(QWidget):
         self.search.textChanged.connect(self._filter)
 
         self.sort_label = QLabel("Sort by:")
-        self.sort_box = QComboBox()
-        for value, label in SORTS.items():
-            self.sort_box.addItem(label, value)
-        self.sort_box.setCurrentIndex(max(0, self.sort_box.findData(settings.ui_value("library/sort", "all"))))
-        self.sort_box.currentIndexChanged.connect(lambda _i: self._sort_changed())
+        self.sort_box = SortBox(library, "library/sort")
+        self.sort_box.changed.connect(self.refresh)
 
         self.new_scene_btn = QPushButton("New scene")
         self.new_scene_btn.setToolTip("Start a new scene in this project")
@@ -777,7 +875,8 @@ class LibraryScreen(QWidget):
                       f"{plural(len(clips), 'clip')} · {format_bytes(self.library.total_size(clips))}")
             self.scene_grid.show_records([])
         sort = self.sort_box.currentData()
-        self.grid.sort = self.video_grid.sort = sort
+        self.grid.set_sort(sort)
+        self.video_grid.set_sort(sort)
         self.grid.show_records(sort_clips(clips, sort), add=("Import clips…", tip))
         self.video_grid.show_records(
             sort_clips(self._videos[::-1], sort) if self.on_videos() else [],
@@ -818,17 +917,6 @@ class LibraryScreen(QWidget):
     def _filter(self, text: str):
         for grid in (self.scene_grid, self.grid, self.video_grid, self.board_grid):
             grid.filter(text)
-
-    def _sort_changed(self):
-        sort = self.sort_box.currentData()
-        settings.set_ui_value("library/sort", sort)
-        if sort == "taken" and not all(c.taken_at for c in self._videos):
-            QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
-            try:
-                self.library.fill_dates()
-            finally:
-                QApplication.restoreOverrideCursor()
-        self.refresh()
 
     def _update_buttons(self):
         project = self.current_project()
@@ -932,7 +1020,7 @@ class LibraryScreen(QWidget):
                 else "The library is empty. Add some videos first.")
             return
         dialog = PickerDialog(
-            f"Add to “{project.name}”",
+            self.library, f"Add to “{project.name}”",
             "Select one or more videos (Ctrl+click or Shift+click for several).\n"
             "Any not imported yet are imported when you first open them.",
             [("Full library", ClipGrid(), available, "")], several=True, parent=self)
@@ -1130,13 +1218,15 @@ class LibraryScreen(QWidget):
 class PickerDialog(QDialog):
     # Choose clips or boards from one or more tabs; `chosen` is the result.
 
-    def __init__(self, title: str, hint: str, pages: list[tuple[str, TileGrid, list, str]],
-                 several: bool = False, parent=None):
+    def __init__(self, library: Library, title: str, hint: str,
+                 pages: list[tuple[str, TileGrid, list, str]], several: bool = False, parent=None):
         # pages: (tab label, grid, what to show in it, text if that's nothing)
         super().__init__(parent)
         self.setWindowTitle(title)
         self.resize(860, 580)
         self.chosen: list = []
+        self._library = library
+        self._pages = pages
         self.grids = [grid for _label, grid, _records, _empty in pages]
 
         self.tabs = QTabWidget()
@@ -1144,7 +1234,6 @@ class PickerDialog(QDialog):
         for label, grid, records, empty_text in pages:
             if not several:
                 grid.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
-            grid.show_records(records)
             grid.opened.connect(lambda _record: self.accept())
             grid.itemSelectionChanged.connect(self._update_button)
             empty = QLabel(empty_text)
@@ -1156,12 +1245,15 @@ class PickerDialog(QDialog):
             self.tabs.addTab(page, label)
         # Start on the first tab with something in it
         self.tabs.setCurrentIndex(next((i for i, p in enumerate(pages) if p[2]), 0))
-        self.tabs.currentChanged.connect(lambda _i: self._update_button())
+        self.tabs.currentChanged.connect(lambda _i: self._tab_changed())
 
-        search = QLineEdit()
-        search.setPlaceholderText("Search")
-        search.setClearButtonEnabled(True)
-        search.textChanged.connect(lambda t: [g.filter(t) for g in self.grids])
+        self.sort_label = QLabel("Sort by:")
+        self.sort_box = SortBox(library, "picker/sort")
+        self.sort_box.changed.connect(self._show_records)
+        self.search = QLineEdit()
+        self.search.setPlaceholderText("Search")
+        self.search.setClearButtonEnabled(True)
+        self.search.textChanged.connect(lambda t: [g.filter(t) for g in self.grids])
 
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Cancel)
         self.add_btn = buttons.addButton("Add", QDialogButtonBox.ButtonRole.AcceptRole)
@@ -1169,13 +1261,35 @@ class PickerDialog(QDialog):
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
 
+        hint_label = QLabel(hint)
+        hint_label.setWordWrap(True)
         top = QHBoxLayout()
-        top.addWidget(QLabel(hint), 1)
-        top.addWidget(search)
+        top.addWidget(hint_label, 1)
+        top.addWidget(self.sort_label)
+        top.addWidget(self.sort_box)
+        top.addWidget(self.search)
         layout = QVBoxLayout(self)
         layout.addLayout(top)
         layout.addWidget(self.tabs, 1)
         layout.addWidget(buttons)
+        self._show_records()
+        self._tab_changed()
+
+    def _show_records(self):
+        sort = self.sort_box.currentData()
+        clips = {c.id: c for c in self._library.videos()}  # read again: dates may have been filled in
+        for _label, grid, records, _empty in self._pages:
+            if isinstance(grid, ClipGrid):
+                grid.set_sort(sort)
+                records = sort_clips([clips[r.id] for r in records if r.id in clips], sort)
+            grid.show_records(records)
+            grid.filter(self.search.text())
+
+    def _tab_changed(self):
+        clips = isinstance(self.grids[self.tabs.currentIndex()], ClipGrid)
+        self.sort_label.setVisible(clips)  # boards aren't sorted
+        self.sort_box.setVisible(clips)
+        self._update_button()
 
     def _selected(self) -> list:
         return self.grids[self.tabs.currentIndex()].selected()
